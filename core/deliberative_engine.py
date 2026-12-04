@@ -456,6 +456,16 @@ class DeliberativeReasoningEngine:
             )
         )
 
+        is_creation_request = bool(
+            (re.search(r"\bqr\s*code\b", cmd_lower) and re.search(r"\b(?:generate|create|make|give|provide|show|build|draw)\b", cmd_lower))
+            or (re.search(r"\b(?:video|clip|animation|gif)\b", cmd_lower) and re.search(r"\b(?:generate|create|make|give|provide|render|produce|animate)\b", cmd_lower))
+            or (
+                re.search(r"\b(?:image|images|wallpaper|gradient|picture|pictures|photo|photos|pic|pics|artwork|drawing|sketch)\b", cmd_lower)
+                and re.search(r"\b(?:generate|create|make|give|provide|draw|render|show|find)\b", cmd_lower)
+                and "screen" not in cmd_lower
+            )
+        )
+
         # Explicit app launch & automation patterns
         app_patterns = [
             r"\b(?:open|launch|start|run)\s+(?:the\s+)?(chrome|google chrome|edge|microsoft edge|firefox|notepad|calculator|calc|paint|cmd|command prompt|powershell|task manager|explorer|settings)\b",
@@ -473,9 +483,9 @@ class DeliberativeReasoningEngine:
             r"\b(?:write|draft|type)\s+(?:a\s+)?(?:short\s+)?note\b",
             r"\b(?:generate|create|make|give|provide|show|build|draw)\b.*\bqr\s*code\b",
             r"\b(?:generate|create|make|give|provide|render|produce|animate)\b.*\b(?:video|clip|animation|gif)\b",
-            r"\b(?:generate|create|make|give|provide|draw|render)\b.*\b(?:image|wallpaper|gradient|picture|photo|artwork)\b",
+            r"\b(?:generate|create|make|give|provide|draw|render|show|find)\b.*\b(?:image|images|wallpaper|gradient|picture|pictures|photo|photos|pic|pics|artwork|drawing|sketch)\b",
         ]
-        is_explicit_desktop_action = (
+        is_explicit_desktop_action = is_creation_request or (
             (not is_informational_question or is_screen_or_math)
             and any(re.search(pat, cmd_lower) for pat in app_patterns)
         )

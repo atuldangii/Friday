@@ -529,8 +529,8 @@ class CommandRouter:
             fmt = "gif" if "gif" in cmd_lower else ("mp4" if "mp4" in cmd_lower else "avi")
             return GenerateVideoAction(prompt=cmd, duration_seconds=dur, output_format=fmt)
 
-        if re.search(r"\b(?:image|wallpaper|gradient|picture|photo|artwork)\b", cmd_lower) and re.search(
-            r"\b(?:generate|create|make|give|provide|draw|render)\b", cmd_lower
+        if re.search(r"\b(?:image|images|wallpaper|gradient|picture|pictures|photo|photos|pic|pics|artwork|drawing|sketch)\b", cmd_lower) and re.search(
+            r"\b(?:generate|create|make|give|provide|draw|render|show|find)\b", cmd_lower
         ) and "screen" not in cmd_lower:
             return GenerateImageAction(prompt=cmd)
 

@@ -10,15 +10,18 @@ Matches reference image:
 """
 
 from datetime import datetime
+import os
+from pathlib import Path
 import re
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QIcon,
     QLinearGradient,
+    QMovie,
     QPainter,
     QPainterPath,
     QPen,
@@ -159,7 +162,8 @@ class MessageBubble(QFrame):
                 "is open" in line_str.lower() or
                 "is running" in line_str.lower() or
                 "all done" in line_str.lower() or
-                "successfully" in line_str.lower()
+                "successfully" in line_str.lower() or
+                line_str.lower().startswith(("created image", "generated qr", "generated "))
             )
 
             if is_success_line and not is_user:
@@ -171,6 +175,10 @@ class MessageBubble(QFrame):
                 lbl.setStyleSheet(f"color: {COLOR_TEXT_PRIMARY}; font-size: 13px; line-height: 1.4;")
 
             content_lay.addWidget(lbl)
+
+        # Inline Media Preview (Images, GIFs, QR codes, and Videos)
+        if not is_user and not is_thought:
+            self._attach_media_preview(content_lay)
 
         # Bottom row with timestamp aligned to the right
         time_row = QHBoxLayout()
@@ -208,6 +216,75 @@ class MessageBubble(QFrame):
                     border-radius: 12px;
                 }
             """)
+
+    def _attach_media_preview(self, content_lay: QVBoxLayout):
+        """Renders inline image/GIF/video previews directly in FRIDAY's chat bubble."""
+        match = re.search(
+            r"([A-Za-z]:\\[^\n\r\"']+\.(?:png|jpg|jpeg|webp|gif|avi|mp4))",
+            self.message,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return
+        media_path = Path(match.group(1).rstrip(".,!?; "))
+        if not media_path.exists():
+            return
+
+        ext = media_path.suffix.lower()
+        preview_lbl = QLabel()
+        preview_lbl.setAlignment(Qt.AlignCenter)
+        preview_lbl.setStyleSheet(
+            "background: #0A0A0E; border: 1px solid rgba(255, 121, 0, 0.35); border-radius: 8px; padding: 4px;"
+        )
+
+        if ext == ".gif":
+            movie = QMovie(str(media_path))
+            if movie.isValid():
+                movie.setScaledSize(QSize(260, 150))
+                preview_lbl.setMovie(movie)
+                movie.start()
+                self._movie = movie
+                content_lay.addWidget(preview_lbl)
+        elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+            pix = QPixmap(str(media_path))
+            if not pix.isNull():
+                preview_lbl.setPixmap(pix.scaled(268, 190, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                content_lay.addWidget(preview_lbl)
+        elif ext == ".avi":
+            # Extract first MJPEG frame for instant inline thumbnail
+            try:
+                raw = media_path.read_bytes()
+                dc = raw.find(b"00dc")
+                if dc != -1 and dc + 8 < len(raw):
+                    flen = int.from_bytes(raw[dc + 4 : dc + 8], "little")
+                    pix = QPixmap()
+                    if pix.loadFromData(raw[dc + 8 : dc + 8 + flen], "JPG"):
+                        preview_lbl.setPixmap(pix.scaled(268, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        content_lay.addWidget(preview_lbl)
+            except Exception:
+                pass
+
+        btn_label = "▶  Play Video" if ext in (".avi", ".mp4", ".gif") else "🔍  Open Full Image"
+        open_btn = QPushButton(btn_label)
+        open_btn.setCursor(Qt.PointingHandCursor)
+        open_btn.setFixedHeight(26)
+        open_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 121, 0, 0.14);
+                border: 1px solid #FF7900;
+                border-radius: 6px;
+                color: #FFAA33;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 2px 10px;
+            }
+            QPushButton:hover {
+                background: #FF7900;
+                color: #FFFFFF;
+            }
+        """)
+        open_btn.clicked.connect(lambda _, p=str(media_path): os.startfile(p))
+        content_lay.addWidget(open_btn, 0, Qt.AlignLeft)
 
 
 class ChatWidget(QWidget):

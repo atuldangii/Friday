@@ -166,7 +166,7 @@ class CloudAIClient:
             return False, f"Vision analysis error: {str(e)}"
 
     def generate_ai_image(self, prompt: str, output_path: Path) -> Tuple[bool, str]:
-        """Generates a high-resolution image via Google Imagen when Gemini API key is configured."""
+        """Generates a high-resolution image via Gemini / Imagen when GEMINI_API_KEY is configured."""
         if not self.is_configured() or self.settings.get("ai.provider", "gemini") != "gemini":
             return False, "Gemini API key not configured."
 
@@ -176,20 +176,44 @@ class CloudAIClient:
 
             api_key = self.settings.get("ai.gemini_api_key") or os.getenv("GEMINI_API_KEY")
             client = genai.Client(api_key=api_key)
-            result = client.models.generate_images(
-                model="imagen-3.0-generate-002",
-                prompt=prompt,
-                config=types.GenerateImagesConfig(
-                    number_of_images=1,
-                    output_mime_type="image/png",
-                ),
-            )
-            generated = getattr(result, "generated_images", None) or []
-            if generated and getattr(generated[0], "image", None) and generated[0].image.image_bytes:
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_bytes(generated[0].image.image_bytes)
-                return True, str(output_path)
-            return False, "No image returned by Imagen."
+
+            # 1. Try Imagen 3
+            try:
+                result = client.models.generate_images(
+                    model="imagen-3.0-generate-002",
+                    prompt=prompt,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        output_mime_type="image/png",
+                    ),
+                )
+                generated = getattr(result, "generated_images", None) or []
+                if generated and getattr(generated[0], "image", None) and generated[0].image.image_bytes:
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output_path.write_bytes(generated[0].image.image_bytes)
+                    return True, str(output_path)
+            except Exception:
+                pass
+
+            # 2. Fallback to Gemini native image generation model
+            for img_model in ("gemini-2.0-flash-exp-image-generation", "gemini-2.5-flash-image"):
+                try:
+                    resp = client.models.generate_content(
+                        model=img_model,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]),
+                    )
+                    for cand in getattr(resp, "candidates", []) or []:
+                        for part in getattr(cand.content, "parts", []) or []:
+                            inline = getattr(part, "inline_data", None)
+                            if inline and getattr(inline, "data", None):
+                                output_path.parent.mkdir(parents=True, exist_ok=True)
+                                output_path.write_bytes(inline.data)
+                                return True, str(output_path)
+                except Exception:
+                    continue
+
+            return False, "No image returned by Gemini/Imagen."
         except Exception as e:
             return False, f"Imagen error: {str(e)}"
 

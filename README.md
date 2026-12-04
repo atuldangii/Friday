@@ -3,7 +3,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%20|%203.12-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4.svg)
 ![GUI](https://img.shields.io/badge/GUI-PySide6%20Qt6-FF7900.svg)
-![Tests](https://img.shields.io/badge/Tests-132%20Passing-22C55E.svg)
+![Tests](https://img.shields.io/badge/Tests-135%20Passing-22C55E.svg)
 ![Architecture](https://img.shields.io/badge/AI-Zero--Browser%20Knowledge%20%2B%20Deliberative%20Brain-00E5FF.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -137,7 +137,7 @@ Run the full test suite:
 ```powershell
 .venv\Scripts\python.exe -m pytest -v
 ```
-**132 automated tests** across 16 test suites verify:
+**135 automated tests** across 16 test suites verify:
 - Real-world knowledge engine (offline math, conversions, world time, live AQI, weather, currency, dictionary, Wikipedia/DDG relevance filtering)
 - Ambient intelligence (executive briefing, clipboard analysis, non-blocking reminders)
 - Task cancellation recovery & wake-word listener thread restart
@@ -156,7 +156,7 @@ Friday/
 ├── config/              # SettingsManager, constants, and risk levels
 ├── core/                # Assistant orchestrator, deliberative brain, knowledge engine,
 │                        # ambient intelligence, command router, task planner, memory, security
-├── tests/               # 132 pytest unit & integration tests
+├── tests/               # 135 pytest unit & integration tests
 ├── ui/                  # PySide6 Arc Reactor HUD, floating overlay, chat cards, settings & dialogs
 ├── voice/               # 24/7 wake-word detector, speech recognition (Vosk/Google), SAPI5 TTS
 ├── friday.py            # Entry point (GUI & CLI)

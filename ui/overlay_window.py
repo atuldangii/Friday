@@ -462,7 +462,7 @@ class FridayOverlayWindow(QWidget):
 
         # Format confirmation with green checkmark
         clean_resp = response_text.strip()
-        if "is open" in clean_resp.lower() or "searching" in clean_resp.lower() or "done" in clean_resp.lower():
+        if "is open" in clean_resp.lower() or "searching" in clean_resp.lower() or "done" in clean_resp.lower() or clean_resp.lower().startswith(("created image", "generated ")):
             self.response_lbl.setText(f"✔ {clean_resp}")
             self.response_lbl.setStyleSheet("color: #22C55E; font-size: 11.5px; font-weight: 500;")
         else:

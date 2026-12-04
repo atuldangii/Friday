@@ -401,13 +401,13 @@ class UtilityGeneratorService:
             flags=re.IGNORECASE,
         ).strip()
         q = re.sub(
-            r"^(?:generate|create|make|give\s+me|provide\s+me|render|produce|draw|animate)\s+(?:a\s+|an\s+)?",
+            r"^(?:generate|create|make|give\s+me|provide\s+me|show\s+me|find\s+me|render|produce|draw|animate)\s+(?:a\s+|an\s+|some\s+)?",
             "",
             q,
             flags=re.IGNORECASE,
         ).strip()
         q = re.sub(
-            r"^(?:\d+\s*(?:sec|second|s)s?\s+)?(?:image|picture|wallpaper|photo|art|video|clip|animation|gif)\s*(?:of|about|showing|with)?\s*",
+            r"^(?:\d+\s*(?:sec|second|s)s?\s+)?(?:images?|pictures?|wallpapers?|photos?|pics?|art(?:work)?|drawings?|sketch(?:es)?|videos?|clips?|animations?|gifs?)\s*(?:of|about|showing|with|for)?\s*",
             "",
             q,
             flags=re.IGNORECASE,
@@ -432,12 +432,15 @@ class UtilityGeneratorService:
             ((36, 14, 28), (249, 115, 22), (253, 224, 71)),    # Golden Sunset
         ]
 
+        is_tree = any(w in p_lower for w in ("tree", "oak", "pine", "forest", "wood", "plant", "leaf", "leaves"))
         is_sunset = any(w in p_lower for w in ("sunset", "sunrise", "mountain", "sun", "orange", "gold"))
         is_ocean = any(w in p_lower for w in ("ocean", "sea", "wave", "water", "blue", "sky"))
         is_space = any(w in p_lower for w in ("space", "galaxy", "star", "cosmos", "nebula", "planet", "purple"))
-        is_nature = any(w in p_lower for w in ("forest", "green", "nature", "emerald", "matrix"))
+        is_nature = any(w in p_lower for w in ("green", "nature", "emerald", "matrix"))
 
-        if is_sunset:
+        if is_tree:
+            c_bg, c1, c2 = (70, 145, 225), (175, 220, 250), (34, 139, 34)
+        elif is_sunset:
             c_bg, c1, c2 = palettes[4]
         elif is_ocean:
             c_bg, c1, c2 = palettes[1]
@@ -465,7 +468,39 @@ class UtilityGeneratorService:
 
         cx, cy = width // 2, height // 2
 
-        if is_sunset:
+        if is_tree:
+            # Scenic tree with sunlit sky, rolling grass, trunk, branches, and swaying canopy
+            sun_x, sun_y = int(width * 0.8), int(height * 0.2)
+            draw.ellipse([sun_x - 36, sun_y - 36, sun_x + 36, sun_y + 36], fill=(255, 240, 160))
+            ground_y = int(height * 0.78)
+            draw.rectangle([0, ground_y, width, height], fill=(46, 125, 50))
+            sway = int(6 * math.sin(phase * 2 * math.pi))
+            trunk_w = max(18, width // 24)
+            # Trunk
+            draw.polygon(
+                [
+                    (cx - trunk_w, ground_y + 10),
+                    (cx + trunk_w, ground_y + 10),
+                    (cx + trunk_w // 2 + sway // 3, int(height * 0.44)),
+                    (cx - trunk_w // 2 + sway // 3, int(height * 0.44)),
+                ],
+                fill=(101, 67, 33),
+            )
+            # Main branches
+            draw.line([(cx, int(height * 0.52)), (cx - width // 10 + sway, int(height * 0.36))], fill=(101, 67, 33), width=max(6, trunk_w // 3))
+            draw.line([(cx, int(height * 0.50)), (cx + width // 10 + sway, int(height * 0.35))], fill=(101, 67, 33), width=max(6, trunk_w // 3))
+            # Layered leafy canopy clusters
+            canopy = [
+                (cx - 70 + sway, int(height * 0.38), 85, (27, 94, 32)),
+                (cx + 70 + sway, int(height * 0.38), 85, (27, 94, 32)),
+                (cx + sway, int(height * 0.27), 100, (46, 125, 50)),
+                (cx - 45 + sway, int(height * 0.31), 72, (67, 160, 71)),
+                (cx + 45 + sway, int(height * 0.32), 72, (76, 175, 80)),
+                (cx + sway, int(height * 0.36), 76, (56, 142, 60)),
+            ]
+            for lx, ly, rad, col in canopy:
+                draw.ellipse([lx - rad, ly - rad, lx + rad, ly + rad], fill=col)
+        elif is_sunset:
             # Glowing sun + layered mountains
             sun_y = int(height * (0.48 + 0.03 * math.sin(phase * 2 * math.pi)))
             sun_r = min(width, height) // 5
@@ -618,25 +653,70 @@ class UtilityGeneratorService:
 
     @staticmethod
     def _fetch_free_ai_image(prompt: str, width: int, height: int) -> Optional[Image.Image]:
-        """Tries zero-key AI image synthesis for descriptive prompts; returns PIL Image or None."""
+        """Tries zero-key AI image synthesis and Wikimedia Commons fallback; returns PIL Image or None."""
         clean = UtilityGeneratorService._clean_media_prompt(prompt)
         if not clean or clean.lower() in ("random", "something", "anything", "art"):
             return None
-        try:
-            url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(clean)}"
-            resp = requests.get(
-                url,
-                params={"width": width, "height": height, "nologo": "true"},
-                headers={"User-Agent": "FridayAIAssistant/1.3"},
-                timeout=10.0,
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             )
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if resp.status_code == 200 and "image" in ctype and len(resp.content) > 256:
-                img = Image.open(io.BytesIO(resp.content))
-                img.load()
-                return img.convert("RGB")
+        }
+
+        # 1. Pollinations AI image generation (Flux, then default model)
+        for params in (
+            {"width": width, "height": height, "model": "flux", "nologo": "true"},
+            {"width": width, "height": height, "nologo": "true"},
+        ):
+            try:
+                url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(clean)}"
+                resp = requests.get(url, params=params, headers=headers, timeout=14.0)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status_code == 200 and "image" in ctype and len(resp.content) > 256:
+                    img = Image.open(io.BytesIO(resp.content))
+                    img.load()
+                    return img.convert("RGB")
+            except Exception:
+                continue
+
+        # 2. Wikimedia Commons silent real-image fallback (for concrete nouns like "tree", "lion", "eiffel tower")
+        try:
+            wiki_resp = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrnamespace": "6",
+                    "gsrsearch": f"{clean} filetype:bitmap",
+                    "gsrlimit": "3",
+                    "prop": "imageinfo",
+                    "iiprop": "url|mime",
+                    "iiurlwidth": str(max(640, width)),
+                    "format": "json",
+                },
+                headers={"User-Agent": "FridayAIAssistant/1.3 (Windows Desktop)"},
+                timeout=4.5,
+            )
+            if wiki_resp.status_code == 200:
+                pages = (wiki_resp.json().get("query") or {}).get("pages") or {}
+                for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+                    infos = page.get("imageinfo") or []
+                    if not infos:
+                        continue
+                    img_url = infos[0].get("thumburl") or infos[0].get("url")
+                    if not img_url:
+                        continue
+                    img_dl = requests.get(img_url, headers=headers, timeout=6.0)
+                    ctype = (img_dl.headers.get("Content-Type") or "").lower()
+                    if img_dl.status_code == 200 and "image" in ctype and len(img_dl.content) > 256:
+                        img = Image.open(io.BytesIO(img_dl.content))
+                        img.load()
+                        return img.convert("RGB")
         except Exception:
             pass
+
         return None
 
     @classmethod

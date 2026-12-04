@@ -209,6 +209,92 @@ def test_friday_core_generates_video_end_to_end(tmp_path):
     core.file_ctrl.open_path.assert_called_once_with(str(target_avi))
 
 
+def test_give_me_an_image_of_tree_never_falls_back_to_wikipedia(tmp_path):
+    """'Give me an image of tree' must generate/provide an image, NOT Wikipedia text."""
+    core = FridayCore()
+    core.tts = MagicMock()
+    core.file_ctrl.open_path = MagicMock(return_value=(True, "Opened"))
+
+    target_png = tmp_path / "tree.png"
+    orig_art = UtilityGeneratorService.generate_art_image
+
+    def _art_in_tmp(**kwargs):
+        kwargs["output_path"] = target_png
+        kwargs["allow_network"] = False
+        return orig_art(**kwargs)
+
+    with patch("core.assistant.UtilityGeneratorService.generate_art_image", side_effect=_art_in_tmp):
+        reply = core.process_command("Give me an image of tree")
+
+    assert target_png.exists()
+    assert "Created image" in reply
+    assert "Quadtree" not in reply
+    core.file_ctrl.open_path.assert_called_once_with(str(target_png))
+
+
+def test_wikimedia_commons_image_fallback(tmp_path):
+    """When Pollinations is unavailable, Wikimedia Commons provides a real image of the subject."""
+    import io
+    from PIL import Image as PILImage
+
+    sample_img = PILImage.new("RGB", (400, 300), (34, 139, 34))
+    buf = io.BytesIO()
+    sample_img.save(buf, format="JPEG")
+    img_bytes = buf.getvalue()
+
+    def fake_get(url, **kwargs):
+        if "pollinations" in url:
+            raise ConnectionError("Pollinations unreachable")
+        if "commons.wikimedia.org" in url:
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "query": {
+                    "pages": {
+                        "1": {"index": 1, "imageinfo": [{"thumburl": "https://upload.wikimedia.org/tree.jpg"}]}
+                    }
+                }
+            }
+            return r
+        return MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"}, content=img_bytes)
+
+    with patch("core.utility_generator.requests.get", side_effect=fake_get):
+        img_path, label = UtilityGeneratorService.generate_art_image(
+            prompt="Give me an image of tree",
+            output_path=tmp_path / "wiki_tree.png",
+        )
+        assert img_path.exists()
+        assert label == "AI Synthesis"
+
+
+def test_chat_bubble_renders_inline_image_and_video_previews(tmp_path):
+    import os
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from ui.chat_widget import MessageBubble
+
+    app = QApplication.instance() or QApplication([])
+
+    img_path, _ = UtilityGeneratorService.generate_art_image(
+        prompt="tree",
+        output_path=tmp_path / "inline_tree.png",
+        allow_network=False,
+    )
+    bubble_img = MessageBubble("FRIDAY", f"Created image '{img_path.name}' at {img_path}.")
+    buttons = bubble_img.findChildren(QPushButton)
+    assert any("Open Full Image" in b.text() for b in buttons)
+
+    avi_path, _ = UtilityGeneratorService.generate_video(
+        prompt="tree",
+        output_path=tmp_path / "inline_tree.avi",
+        duration_seconds=2,
+        fps=6,
+        allow_network=False,
+    )
+    bubble_vid = MessageBubble("FRIDAY", f"Generated 2s video '{avi_path.name}' at {avi_path}.")
+    vid_buttons = bubble_vid.findChildren(QPushButton)
+    assert any("Play Video" in b.text() for b in vid_buttons)
+
+
 def test_instant_utilities_passwords_pins_uuid_random():
     pw_res = UtilityGeneratorService.try_instant_utility("generate a strong 20 character password")
     assert pw_res is not None and "20-character" in pw_res[0]
