@@ -27,6 +27,7 @@ import urllib.request
 from config.settings import SettingsManager
 from core.ambient_intelligence import (
     ClipboardIntelligenceService,
+    PersonalizedAdvisorService,
     ReminderManager,
     WorkstationBriefingService,
 )
@@ -70,6 +71,7 @@ class DeliberativeReasoningEngine:
         self.reminders = ReminderManager()
         self.briefing = WorkstationBriefingService(self.knowledge)
         self.clipboard = ClipboardIntelligenceService(self.knowledge)
+        self.advisor = PersonalizedAdvisorService(self.memory, self.knowledge, self.briefing)
 
     def deliberate(self, user_text: str) -> DeliberationResult:
         """
@@ -581,7 +583,11 @@ class DeliberativeReasoningEngine:
             if live_snippet:
                 live_context = f"\n\nReal-time background knowledge:\n{live_snippet}"
 
-        full_prompt = f"Recent conversation:\n{history_context}{facts_context}{live_context}\n\nUser: {prompt}"
+        profile_context = self.advisor.format_profile_for_llm()
+        full_prompt = (
+            f"User personalization context:\n{profile_context}\n\n"
+            f"Recent conversation:\n{history_context}{facts_context}{live_context}\n\nUser: {prompt}"
+        )
 
         try:
             if provider == "gemini":
@@ -681,10 +687,21 @@ class DeliberativeReasoningEngine:
 
         is_knowledge_q = bool(
             re.match(
-                r"^(?:what|who|why|when|where|how|explain|define|tell\s+me|give\s+me|check|convert|calculate)\b",
+                r"^(?:what|who|why|when|where|how|explain|define|tell\s+me|give\s+me|check|convert|calculate|suggest|recommend|should\s+i|which)\b",
                 p_lower,
             )
         )
+
+        # ── A2. Personalized Suggestions & Recommendations ("According to me")
+        if re.search(
+            r"\b(?:suggest|suggestion|suggestions|recommend|recommendation|recommendations|advise|advice)\b"
+            r"|\b(?:what\s+should\s+i|which\s+(?:one|movie|book|song|language|project|laptop|phone)\s+should\s+i|"
+            r"should\s+i\s+(?:go|wear|carry|watch|learn|build)|according\s+to\s+me|based\s+on\s+my|"
+            r"i\'m\s+bored|i\s+am\s+bored)\b",
+            p_lower,
+        ):
+            reply, thought = self.advisor.suggest(prompt, user_name=user_name)
+            return (thought, reply)
 
         # ── B. Emotional Empathy & User Feelings (skip when user is asking a factual question)
         if not is_knowledge_q and any(re.search(rf"\b{w}\b", p_lower) for w in ["tired", "exhausted", "sleepy", "drained"]):

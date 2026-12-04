@@ -306,3 +306,292 @@ class ClipboardIntelligenceService:
         if len(first_sentence) > 220:
             first_sentence = first_sentence[:220].rstrip() + "..."
         return f"Your clipboard holds {word_count} words across {len(lines)} line(s). Key summary: {first_sentence}"
+
+
+class PersonalizedAdvisorService:
+    """
+    Generates tailored suggestions and recommendations based on the user's stored profile,
+    recent conversations, workstation telemetry, time of day, and live local environment.
+    """
+
+    def __init__(self, memory_manager: Any = None, knowledge_engine: Any = None, briefing_service: Any = None):
+        self.memory = memory_manager
+        self.knowledge = knowledge_engine
+        self.briefing = briefing_service
+
+    def gather_profile(self) -> Dict[str, Any]:
+        facts: Dict[str, str] = {}
+        recent_topics: List[str] = []
+        recent_assistant: List[str] = []
+
+        if self.memory is not None:
+            try:
+                for m in self.memory.list_all_memories():
+                    facts[m["key"].lower()] = str(m["value"])
+            except Exception:
+                pass
+            try:
+                for t in self.memory.get_recent_conversation(limit=14):
+                    if t.get("role") == "user":
+                        recent_topics.append(t.get("content", "").lower())
+                    elif t.get("role") == "assistant":
+                        recent_assistant.append(t.get("content", "").lower())
+            except Exception:
+                pass
+
+        return {
+            "facts": facts,
+            "recent_topics": recent_topics,
+            "recent_assistant": recent_assistant,
+        }
+
+    def format_profile_for_llm(self) -> str:
+        """Builds a compact personalization summary for Cloud AI prompts."""
+        prof = self.gather_profile()
+        facts = prof["facts"]
+        now = datetime.now()
+        lines = [f"Current local time: {now.strftime('%A, %I:%M %p')}."]
+        if facts:
+            lines.append("User preferences & facts: " + "; ".join(f"{k}: {v}" for k, v in list(facts.items())[:12]))
+        if prof["recent_topics"]:
+            lines.append("Recent user topics: " + " | ".join(prof["recent_topics"][-5:]))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _pick_fresh(candidates: List[Tuple[str, str]], recent_assistant: List[str]) -> Tuple[str, str]:
+        """Picks the first recommendation not recently mentioned in assistant turns."""
+        joined_recent = " ".join(recent_assistant[-4:])
+        for title, why in candidates:
+            if title.lower() not in joined_recent:
+                return title, why
+        return candidates[0]
+
+    def suggest(
+        self,
+        query: str,
+        user_name: str = "Boss",
+        allow_network: bool = True,
+    ) -> Tuple[str, str]:
+        """
+        Produces a personalized suggestion tailored to the user.
+        Returns (response_text, thought).
+        """
+        q_lower = (query or "").lower().strip()
+        prof = self.gather_profile()
+        facts = prof["facts"]
+        recent_topics_text = " ".join(prof["recent_topics"])
+        recent_assistant = prof["recent_assistant"]
+        profile_Blob = " ".join(list(facts.values()) + prof["recent_topics"]).lower()
+
+        now = datetime.now()
+        hour = now.hour
+        day_part = "morning" if hour < 12 else ("afternoon" if hour < 17 else ("evening" if hour < 22 else "late night"))
+
+        city = facts.get("home city") or facts.get("city") or facts.get("location") or ""
+        project = facts.get("current project") or facts.get("project") or ""
+        occupation = facts.get("occupation") or facts.get("job") or ""
+        fav_lang = facts.get("favorite programming language") or facts.get("favorite language") or ""
+        fav_movie = facts.get("favorite movie") or facts.get("favorite movie genre") or facts.get("favorite genre") or ""
+        fav_music = facts.get("favorite music") or facts.get("favorite music artist") or facts.get("favorite song") or ""
+        hobby = facts.get("hobby") or facts.get("favorite hobby") or ""
+
+        # 1. Outdoor / Weather / Wear / Walk / Commute Advice
+        if re.search(r"\b(?:outside|walk|jog|run|wear|outfit|clothes|jacket|umbrella|go\s+out|picnic|trip\s+today)\b", q_lower):
+            loc_target = city if city else "my current location"
+            weather_txt = ""
+            aqi_txt = ""
+            if allow_network and self.knowledge is not None:
+                try:
+                    w = self.knowledge._try_weather(f"weather in {loc_target}")
+                    if w:
+                        weather_txt = w.text
+                except Exception:
+                    pass
+                try:
+                    a = self.knowledge._try_air_quality(f"air quality in {loc_target}")
+                    if a:
+                        aqi_txt = a.text
+                except Exception:
+                    pass
+
+            advice_bits = []
+            if aqi_txt:
+                m_aqi = re.search(r"is\s+(\d+)", aqi_txt)
+                aqi_num = int(m_aqi.group(1)) if m_aqi else 0
+                if aqi_num > 150:
+                    advice_bits.append("Air quality is currently unhealthy, so I recommend staying indoors or wearing an N95 mask if you must step out.")
+                elif aqi_num > 100:
+                    advice_bits.append("Air quality is moderate-to-sensitive, so keep strenuous outdoor exercise brief.")
+                else:
+                    advice_bits.append("Air quality looks good for heading outdoors.")
+            if weather_txt:
+                if any(r in weather_txt.lower() for r in ("rain", "drizzle", "shower", "thunderstorm")):
+                    advice_bits.append("Carry an umbrella or waterproof jacket because rain is reported.")
+                else:
+                    m_temp = re.search(r"(-?\d+(?:\.\d+)?)\s*°\s*C", weather_txt)
+                    if m_temp:
+                        tc = float(m_temp.group(1))
+                        if tc <= 14:
+                            advice_bits.append(f"It's chilly at {tc}°C, so wear a warm jacket or layered clothing.")
+                        elif tc >= 30:
+                            advice_bits.append(f"It's warm at {tc}°C, so go with light breathable cotton and stay hydrated.")
+                        else:
+                            advice_bits.append(f"At {tc}°C, light comfortable layers are ideal.")
+
+            if advice_bits:
+                ctx = f" ({weather_txt} {aqi_txt})".strip()
+                loc_note = f" for {city}" if city else ""
+                return (
+                    f"Based on current conditions{loc_note}, {user_name}: {' '.join(advice_bits)}{ctx}",
+                    "Personalized Advisor: Evaluated live local weather and air quality against user request.",
+                )
+
+        # 2. Movies / Shows
+        if re.search(r"\b(?:movie|film|series|show|watch|netflix)\b", q_lower):
+            if any(k in profile_Blob for k in ("sci-fi", "scifi", "space", "ai", "quantum", "interstellar", "iron man", "stark", "tech", "python", "coding")):
+                picks = [
+                    ("Interstellar", "matches your interest in space, science, and deep storytelling"),
+                    ("Ex Machina", "fits your interest in artificial intelligence and sharp sci-fi thrillers"),
+                    ("The Martian", "combines engineering problem-solving with smart sci-fi optimism"),
+                ]
+            elif any(k in profile_Blob for k in ("action", "thriller", "marvel", "avenger")):
+                picks = [
+                    ("Iron Man", "matches the Stark-tech energy and fast-paced action you enjoy"),
+                    ("Inception", "blends high-stakes action with clever layered storytelling"),
+                    ("Edge of Tomorrow", "offers crisp sci-fi action with great pacing"),
+                ]
+            else:
+                picks = [
+                    ("The Social Network", "sharp, motivating, and great if you enjoy tech and building things"),
+                    ("Inception", "an engaging mind-bending thriller for your " + day_part),
+                    ("The Secret Life of Walter Mitty", "uplifting and visually refreshing"),
+                ]
+            title, why = self._pick_fresh(picks, recent_assistant)
+            pref_note = f" (knowing your preference for {fav_movie})" if fav_movie else ""
+            return (
+                f"For you this {day_part}{pref_note}, {user_name}, I suggest watching '{title}' — it {why}. Tell me your favorite genre anytime to fine-tune future picks.",
+                f"Personalized Advisor: Selected '{title}' aligned with user profile and recent topics.",
+            )
+
+        # 3. Music / Songs
+        if re.search(r"\b(?:music|song|songs|playlist|listen|track|tracks)\b", q_lower):
+            if fav_music:
+                return (
+                    f"Since you enjoy {fav_music}, {user_name}, I recommend queuing a {fav_music} mix or instrumental soundtrack for this {day_part}. Say 'Play {fav_music} on YouTube' whenever you're ready.",
+                    f"Personalized Advisor: Tailored music recommendation to stored preference '{fav_music}'.",
+                )
+            if project or occupation or "code" in profile_Blob or "python" in profile_Blob:
+                picks = [
+                    ("Hans Zimmer Interstellar Focus Mix", "ideal deep-focus ambient music while you work"),
+                    ("Lofi Synthwave Chill Beats", "keeps steady momentum without distracting lyrics"),
+                ]
+            else:
+                picks = [
+                    ("Acoustic Evening Mix", f"relaxed and balanced for a {day_part} reset"),
+                    ("Atmospheric Electronic Chill", "smooth background energy for focus or unwinding"),
+                ]
+            title, why = self._pick_fresh(picks, recent_assistant)
+            return (
+                f"I'd suggest '{title}' for this {day_part}, {user_name} — {why}. Would you like me to play it on YouTube?",
+                "Personalized Advisor: Recommended music matched to user's context and time of day.",
+            )
+
+        # 4. Books / Reading
+        if re.search(r"\b(?:book|books|read|reading|novel)\b", q_lower):
+            if any(k in profile_Blob for k in ("ai", "code", "python", "engineer", "developer", "tech", "friday", "project")):
+                picks = [
+                    ("Atomic Habits by James Clear", "practical systems for compounding daily engineering & personal progress"),
+                    ("The Pragmatic Programmer", "timeless insights tailored to builders and software creators"),
+                    ("Project Hail Mary by Andy Weir", "fun, science-driven fiction full of clever problem-solving"),
+                ]
+            else:
+                picks = [
+                    ("Atomic Habits by James Clear", "actionable and easy to apply right away"),
+                    ("Deep Work by Cal Newport", "great for sharpening focus and creative output"),
+                    ("The Alchemist by Paulo Coelho", "a short, inspiring read for any mood"),
+                ]
+            title, why = self._pick_fresh(picks, recent_assistant)
+            return (
+                f"I recommend '{title}', {user_name} — it offers {why}.",
+                "Personalized Advisor: Matched book suggestion to user profile.",
+            )
+
+        # 5. Learning / Coding / Project Ideas
+        if re.search(r"\b(?:learn|skill|project|build|coding|programming|career|tech\s+stack|app\s+idea)\b", q_lower):
+            lang_hint = fav_lang or ("Python" if "python" in profile_Blob or not occupation else occupation)
+            proj_ctx = f" alongside your work on {project}" if project else ""
+            if "python" in lang_hint.lower() or "ai" in profile_Blob:
+                picks = [
+                    ("Build a Local RAG Document Assistant", f"pairs naturally with {lang_hint}{proj_ctx} using embeddings and local files"),
+                    ("Create an Automated Daily Workflow Agent", f"sharpens your {lang_hint} automation and API orchestration skills"),
+                    ("Experiment with Real-Time Voice/Vision Pipelines", "builds directly on multimodal AI engineering"),
+                ]
+            else:
+                picks = [
+                    ("Build a Full-Stack AI Productivity Dashboard", f"practical portfolio piece tailored to {lang_hint}{proj_ctx}"),
+                    ("Automate a Repetitive Daily Task with Clean Tests", "high-leverage engineering practice"),
+                ]
+            title, why = self._pick_fresh(picks, recent_assistant)
+            return (
+                f"According to your background{proj_ctx}, {user_name}, I suggest: {title} — it {why}.",
+                "Personalized Advisor: Synthesized technical/learning suggestion from user profile.",
+            )
+
+        # 6. Product / Real-World Buying Advice (enriched with user context + live knowledge)
+        if re.search(r"\b(?:laptop|phone|smartphone|headphone|earbuds|monitor|keyboard|mouse|bike|car|gift)\b", q_lower):
+            enriched = query
+            if occupation and occupation.lower() not in q_lower:
+                enriched = f"{query} for {occupation}"
+            elif project and "laptop" in q_lower:
+                enriched = f"{query} for {project}"
+            if allow_network and self.knowledge is not None:
+                k_ans = self.knowledge.answer(enriched)
+                if k_ans and k_ans.text:
+                    return (
+                        f"Tailored for you{f' ({occupation})' if occupation else ''}, {user_name}: {k_ans.text}",
+                        f"Personalized Advisor: Enriched recommendation query with user profile ('{enriched}').",
+                    )
+
+        # 7. General "What should I do?" / "Give me a suggestion according to me"
+        notes: List[str] = []
+        if self.briefing is not None:
+            try:
+                diag = self.briefing.get_system_diagnostics()
+                if diag["ram_percent"] >= 85:
+                    notes.append(f"Your system RAM is high ({diag['ram_percent']}%), so closing unused tabs or {diag.get('top_process') or 'heavy apps'} first would speed things up.")
+            except Exception:
+                pass
+
+        if project:
+            notes.append(f"Since you're working on {project}, this {day_part} is a great window to knock out one focused 25-minute milestone on it—I can set a timer if you'd like.")
+        elif hobby:
+            notes.append(f"Since you enjoy {hobby}, taking a short {day_part} session for {hobby} would be a great recharge.")
+        elif occupation:
+            notes.append(f"With your background in {occupation}, you could spend 20 minutes exploring a new tool or automating one repetitive task.")
+        elif recent_topics_text:
+            if any(w in recent_topics_text for w in ("air quality", "weather", "aqi")):
+                notes.append("Earlier you checked local air quality/weather—if you're planning to step out, I can give you a quick outdoor readiness check.")
+            elif any(w in recent_topics_text for w in ("image", "video", "qr")):
+                notes.append("You've been experimenting with media creation—try asking me to generate an animated GIF or cinematic scene video.")
+
+        if not notes:
+            if hour < 12:
+                notes.append("Start with a quick Daily Briefing to check local weather, AQI, and system health, then tackle your top priority for 25 minutes.")
+            elif hour < 17:
+                notes.append("Take a quick stretch break, hydrate, and focus on one concrete task—I can set a 25-minute Pomodoro timer for you.")
+            else:
+                notes.append("Unwind this evening with some ambient music, a good sci-fi film like Interstellar, or let me set tomorrow's reminders.")
+
+        profile_Summary = []
+        if city:
+            profile_Summary.append(f"city: {city}")
+        if occupation:
+            profile_Summary.append(f"role: {occupation}")
+        if project:
+            profile_Summary.append(f"project: {project}")
+        ctx_tag = f" (considering {', '.join(profile_Summary)})" if profile_Summary else ""
+
+        return (
+            f"Here is my suggestion for you{ctx_tag}, {user_name}: {' '.join(notes)} If you share more preferences—like 'My favorite hobby is photography'—my suggestions will adapt even more closely.",
+            "Personalized Advisor: Generated tailored recommendation from user memory, time of day, and recent context.",
+        )

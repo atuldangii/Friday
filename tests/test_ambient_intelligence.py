@@ -114,3 +114,49 @@ def test_friday_core_reminder_callback_speaks_and_notifies():
     core._on_reminder_fired("join standup")
     assert chat_events == [("FRIDAY", "⏰ Reminder: join standup")]
     core.tts.speak.assert_called_once()
+
+
+def test_personalized_advisor_suggestions_and_environment():
+    from core.ambient_intelligence import PersonalizedAdvisorService
+
+    mem = MemoryManager()
+    mem.clear_all()
+    mem.store_fact("home city", "Delhi")
+    mem.store_fact("occupation", "AI Engineer")
+    mem.store_fact("current project", "FRIDAY Assistant")
+    mem.store_fact("favorite movie genre", "sci-fi")
+    mem.log_turn("user", "I love space and artificial intelligence")
+
+    ke = RealWorldKnowledgeEngine()
+    ke._try_weather = MagicMock(
+        return_value=KnowledgeAnswer(text="Currently in Delhi, it is 22°C with clear skies.", source="weather")
+    )
+    ke._try_air_quality = MagicMock(
+        return_value=KnowledgeAnswer(text="The current Air Quality Index in Delhi is 185 (Unhealthy).", source="air_quality")
+    )
+
+    engine = DeliberativeReasoningEngine(memory_manager=mem)
+    engine.knowledge = ke
+    engine.advisor.knowledge = ke
+
+    # 1. Outdoor advice considers live AQI
+    r_out = engine.deliberate("should I go for a walk outside?")
+    assert r_out.intent == "conversation"
+    assert "unhealthy" in r_out.response_text.lower() or "indoors" in r_out.response_text.lower()
+
+    # 2. Movie suggestion tailored to sci-fi/AI and never triggers 'sad' empathy
+    r_mov = engine.deliberate("suggest a movie according to me")
+    assert r_mov.intent == "conversation"
+    assert any(m in r_mov.response_text for m in ("Interstellar", "Ex Machina", "The Martian"))
+
+    # 3. Learning / coding idea considers project & occupation
+    r_proj = engine.deliberate("suggest a coding project for me")
+    assert "FRIDAY Assistant" in r_proj.response_text
+
+    # 4. General 'according to me' suggestion uses stored profile
+    r_gen = engine.deliberate("give me a suggestion according to me")
+    assert "Delhi" in r_gen.response_text or "FRIDAY Assistant" in r_gen.response_text
+
+    # 5. 'suggest a sad movie' does not falsely trigger sad empathy
+    r_sad = engine.deliberate("suggest a good sad movie")
+    assert "deep breath" not in r_sad.response_text.lower()

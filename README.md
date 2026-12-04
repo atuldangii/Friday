@@ -3,7 +3,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%20|%203.12-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4.svg)
 ![GUI](https://img.shields.io/badge/GUI-PySide6%20Qt6-FF7900.svg)
-![Tests](https://img.shields.io/badge/Tests-135%20Passing-22C55E.svg)
+![Tests](https://img.shields.io/badge/Tests-136%20Passing-22C55E.svg)
 ![Architecture](https://img.shields.io/badge/AI-Zero--Browser%20Knowledge%20%2B%20Deliberative%20Brain-00E5FF.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -60,6 +60,7 @@ Ask FRIDAY almost anything in natural language and receive a crisp spoken & disp
 ### 2. Ambient & Proactive Workstation Intelligence (`core/ambient_intelligence.py`)
 - **Executive Morning / Status Briefing (`"Give me a morning briefing"`):** Combines live local weather + AQI with real-time CPU load, RAM usage, disk usage, battery status, top memory-consuming process, and active reminders.
 - **Live Clipboard Intelligence (`"Explain what I copied"` / `"Summarize my clipboard"` / `"What did I copy"`):** Evaluates copied math, defines copied words, summarizes copied paragraphs or Python error tracebacks, or reads clipboard contents aloud.
+- **Personalized Advisor (`"Suggest a movie according to me"` / `"Should I go outside?"` / `"Suggest a coding project"`):** Tailors recommendations using your stored facts/preferences, recent conversation history, workstation load, time of day, and live local weather + AQI.
 - **Non-Blocking Background Timers & Reminders (`"Remind me in 10 minutes to join standup"`):** Schedules background daemon timers that alert you via voice and pop up the floating HUD overlay even when minimized.
 - **On-Demand Offline QR Code, Image, Video & Utility Generator (`core/utility_generator.py`):** Generates scannable ISO/IEC 18004 QR code PNGs (`"provide me a random qr code image"`, `"qr code for my clipboard"`), tiered AI/procedural images (`"generate an image of a cyberpunk city"` via Gemini Imagen, zero-key AI synthesis, or offline procedural scenes), playable `.avi`/`.gif`/`.mp4` videos (`"create a 4 second video of ocean waves"` via Gemini Veo, Ken Burns AI motion, or procedural motion engine), secure passwords, PINs, UUIDs, and random values.
 
@@ -137,7 +138,7 @@ Run the full test suite:
 ```powershell
 .venv\Scripts\python.exe -m pytest -v
 ```
-**135 automated tests** across 16 test suites verify:
+**136 automated tests** across 16 test suites verify:
 - Real-world knowledge engine (offline math, conversions, world time, live AQI, weather, currency, dictionary, Wikipedia/DDG relevance filtering)
 - Ambient intelligence (executive briefing, clipboard analysis, non-blocking reminders)
 - Task cancellation recovery & wake-word listener thread restart
@@ -156,7 +157,7 @@ Friday/
 ├── config/              # SettingsManager, constants, and risk levels
 ├── core/                # Assistant orchestrator, deliberative brain, knowledge engine,
 │                        # ambient intelligence, command router, task planner, memory, security
-├── tests/               # 135 pytest unit & integration tests
+├── tests/               # 136 pytest unit & integration tests
 ├── ui/                  # PySide6 Arc Reactor HUD, floating overlay, chat cards, settings & dialogs
 ├── voice/               # 24/7 wake-word detector, speech recognition (Vosk/Google), SAPI5 TTS
 ├── friday.py            # Entry point (GUI & CLI)

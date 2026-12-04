@@ -1,6 +1,7 @@
 from .assistant import FridayCore
 from .ambient_intelligence import (
     ClipboardIntelligenceService,
+    PersonalizedAdvisorService,
     ReminderManager,
     WorkstationBriefingService,
 )
@@ -15,6 +16,7 @@ from .utility_generator import UtilityGeneratorService
 __all__ = [
     "FridayCore",
     "ClipboardIntelligenceService",
+    "PersonalizedAdvisorService",
     "ReminderManager",
     "WorkstationBriefingService",
     "CommandRouter",
