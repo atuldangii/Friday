@@ -14,6 +14,8 @@ from ai.tool_schemas import (
     ConversationalResponseAction,
     FindFileAction,
     FridayAction,
+    GenerateImageAction,
+    GenerateQrAction,
     LaunchAppAction,
     MediaControlAction,
     NavigateWebsiteAction,
@@ -33,11 +35,13 @@ from automation.desktop import DesktopController
 from automation.files import FileController
 from config.constants import RiskLevel
 from config.settings import SettingsManager
+from core.ambient_intelligence import ClipboardIntelligenceService
 from core.command_router import CommandRouter
 from core.deliberative_engine import DeliberativeReasoningEngine
 from core.memory import MemoryManager
 from core.permissions import ActionRequest, SecurityManager
 from core.task_planner import TaskPlanner
+from core.utility_generator import UtilityGeneratorService
 from voice.speech_recognition import SpeechRecognizer
 from voice.text_to_speech import TextToSpeechEngine
 from voice.wake_word import WakeWordDetector
@@ -444,6 +448,29 @@ class FridayCore:
                 assert isinstance(action, ClarificationAction)
                 success = True
                 message = action.question
+
+            elif action_type == "generate_qr":
+                assert isinstance(action, GenerateQrAction)
+                payload = action.data
+                if action.use_clipboard:
+                    payload = ClipboardIntelligenceService.read_clipboard() or None
+                img_path, encoded_payload = UtilityGeneratorService.generate_qr_image(data=payload)
+                self.file_ctrl.open_path(str(img_path))
+                success = True
+                message = (
+                    f"Generated QR code image '{img_path.name}' encoding '{encoded_payload}' "
+                    f"at {img_path}."
+                )
+
+            elif action_type == "generate_image":
+                assert isinstance(action, GenerateImageAction)
+                img_path, accent_hex = UtilityGeneratorService.generate_art_image(prompt=action.prompt)
+                self.file_ctrl.open_path(str(img_path))
+                success = True
+                message = (
+                    f"Created custom image '{img_path.name}' (accent {accent_hex}) "
+                    f"at {img_path}."
+                )
 
             elif action_type == "chat_response":
                 assert isinstance(action, ConversationalResponseAction)

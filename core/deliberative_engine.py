@@ -32,6 +32,7 @@ from core.ambient_intelligence import (
 )
 from core.knowledge_engine import RealWorldKnowledgeEngine
 from core.memory import MemoryManager
+from core.utility_generator import UtilityGeneratorService
 
 
 class DeliberationResult:
@@ -330,14 +331,25 @@ class DeliberativeReasoningEngine:
                 response_text=f"System RAM is at {diag['ram_percent']}% ({diag['ram_used_gb']} of {diag['ram_total_gb']} GB). The highest memory consumer is {top}.",
             )
 
-        # 3. Live Clipboard Intelligence
-        if re.search(r"\b(?:clipboard|what\s+i\s+copied|what\s+did\s+i\s+copy)\b", cmd_lower):
+        # 3. Live Clipboard Intelligence (skip if asking to generate QR code from clipboard)
+        if re.search(r"\b(?:clipboard|what\s+i\s+copied|what\s+did\s+i\s+copy)\b", cmd_lower) and not re.search(r"\bqr\s*code\b", cmd_lower):
             clip_ans = self.clipboard.analyze_clipboard(cmd_lower)
             return DeliberationResult(
                 thought="Clipboard Intelligence: Analyzed current Windows clipboard content directly.",
                 is_sensible=True,
                 intent="conversation",
                 response_text=clip_ans,
+            )
+
+        # 4. Instant Utility Generation (passwords, PINs, UUIDs, random numbers, coin/dice, hex colors)
+        util_res = UtilityGeneratorService.try_instant_utility(clean_text)
+        if util_res:
+            util_text, util_thought = util_res
+            return DeliberationResult(
+                thought=util_thought,
+                is_sensible=True,
+                intent="conversation",
+                response_text=util_text,
             )
 
         # ── 5b. Explicit Desktop Commands ─────────────────────────────────────
@@ -377,6 +389,8 @@ class DeliberativeReasoningEngine:
             r"^(?:please\s+|can\s+you\s+)?(?:calculate|compute)\b|\b(?:calculate|compute)\s+[0-9\(]",
             r"\b(?:what is)\s+[0-9]+(?:\.[0-9]+)?\s*[\+\-\*\/x]\s*[0-9]+",
             r"\b(?:write|draft|type)\s+(?:a\s+)?(?:short\s+)?note\b",
+            r"\b(?:generate|create|make|give|provide|show|build|draw)\b.*\bqr\s*code\b",
+            r"\b(?:generate|create|make|give|provide|draw)\b.*\b(?:image|wallpaper|gradient|picture)\b",
         ]
         is_explicit_desktop_action = (
             (not is_informational_question or is_screen_or_math)

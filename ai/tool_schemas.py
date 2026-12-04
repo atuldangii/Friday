@@ -143,6 +143,19 @@ class ConversationalResponseAction(BaseToolAction):
     risk_level: RiskLevel = RiskLevel.LOW
 
 
+class GenerateQrAction(BaseToolAction):
+    action_type: Literal["generate_qr"] = "generate_qr"
+    data: Optional[str] = Field(default=None, description="Text or URL to encode; None for random")
+    use_clipboard: bool = Field(default=False, description="Encode current clipboard content")
+    risk_level: RiskLevel = RiskLevel.LOW
+
+
+class GenerateImageAction(BaseToolAction):
+    action_type: Literal["generate_image"] = "generate_image"
+    prompt: str = Field(default="", description="Visual theme/color prompt for image generation")
+    risk_level: RiskLevel = RiskLevel.LOW
+
+
 FridayAction = Union[
     LaunchAppAction,
     WebSearchAction,
@@ -160,4 +173,6 @@ FridayAction = Union[
     PowerAction,
     ClarificationAction,
     ConversationalResponseAction,
+    GenerateQrAction,
+    GenerateImageAction,
 ]

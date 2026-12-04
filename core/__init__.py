@@ -10,6 +10,7 @@ from .knowledge_engine import RealWorldKnowledgeEngine
 from .permissions import SecurityManager, ActionRequest
 from .task_planner import TaskPlanner
 from .memory import MemoryManager
+from .utility_generator import UtilityGeneratorService
 
 __all__ = [
     "FridayCore",
@@ -23,4 +24,5 @@ __all__ = [
     "ActionRequest",
     "TaskPlanner",
     "MemoryManager",
+    "UtilityGeneratorService",
 ]

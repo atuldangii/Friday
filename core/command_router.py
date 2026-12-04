@@ -16,6 +16,8 @@ from ai.tool_schemas import (
     ConversationalResponseAction,
     FindFileAction,
     FridayAction,
+    GenerateImageAction,
+    GenerateQrAction,
     LaunchAppAction,
     MediaControlAction,
     NavigateWebsiteAction,
@@ -501,6 +503,27 @@ class CommandRouter:
             return WebSearchAction(query=query, browser=b_id)
 
         # ── End Browser Patterns ──────────────────────────────────────────────
+
+        # 4b. QR Code & Image Asset Generation
+        if re.search(r"\bqr\s*code\b", cmd_lower) and re.search(
+            r"\b(?:generate|create|make|give|provide|show|build|draw)\b", cmd_lower
+        ):
+            if "clipboard" in cmd_lower or "what i copied" in cmd_lower:
+                return GenerateQrAction(use_clipboard=True)
+            payload_match = re.search(
+                r"\bqr\s*code(?:\s+image)?\s+(?:for|of|with|encoding)\s+(.+)$",
+                cmd,
+                flags=re.IGNORECASE,
+            )
+            payload = payload_match.group(1).strip(" \"'.") if payload_match else None
+            if payload and re.fullmatch(r"(?:me|us|(?:a\s+)?random(?:\s+qr\s*code)?(?:\s+image)?)", payload, re.IGNORECASE):
+                payload = None
+            return GenerateQrAction(data=payload)
+
+        if re.search(r"\b(?:image|wallpaper|gradient|picture)\b", cmd_lower) and re.search(
+            r"\b(?:generate|create|make|give|provide|draw)\b", cmd_lower
+        ) and "screen" not in cmd_lower:
+            return GenerateImageAction(prompt=cmd)
 
         # 5. Open Notepad and write text / Take note
         note_match = re.search(
