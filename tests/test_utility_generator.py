@@ -232,8 +232,8 @@ def test_give_me_an_image_of_tree_never_falls_back_to_wikipedia(tmp_path):
     core.file_ctrl.open_path.assert_called_once_with(str(target_png))
 
 
-def test_wikimedia_commons_image_fallback(tmp_path):
-    """When Pollinations is unavailable, Wikimedia Commons provides a real image of the subject."""
+def test_wikimedia_and_wikipedia_image_fallback(tmp_path):
+    """When Pollinations is unavailable, Wikipedia PageImages / Wikimedia Commons provides a real photo."""
     import io
     from PIL import Image as PILImage
 
@@ -245,12 +245,23 @@ def test_wikimedia_commons_image_fallback(tmp_path):
     def fake_get(url, **kwargs):
         if "pollinations" in url:
             raise ConnectionError("Pollinations unreachable")
+        if "en.wikipedia.org" in url:
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "query": {
+                    "pages": {
+                        "1": {"index": 1, "title": "Tree", "thumbnail": {"source": "https://upload.wikimedia.org/oak_tree.jpg"}},
+                        "2": {"index": 2, "title": "Kruskal's tree theorem"},
+                    }
+                }
+            }
+            return r
         if "commons.wikimedia.org" in url:
             r = MagicMock(status_code=200)
             r.json.return_value = {
                 "query": {
                     "pages": {
-                        "1": {"index": 1, "imageinfo": [{"thumburl": "https://upload.wikimedia.org/tree.jpg"}]}
+                        "1": {"index": 1, "title": "File:Rain tree.jpg", "imageinfo": [{"mime": "image/jpeg", "thumburl": "https://upload.wikimedia.org/rain_tree.jpg"}]}
                     }
                 }
             }
@@ -259,11 +270,20 @@ def test_wikimedia_commons_image_fallback(tmp_path):
 
     with patch("core.utility_generator.requests.get", side_effect=fake_get):
         img_path, label = UtilityGeneratorService.generate_art_image(
-            prompt="Give me an image of tree",
+            prompt="Generate an image of tree",
             output_path=tmp_path / "wiki_tree.png",
         )
         assert img_path.exists()
-        assert label == "AI Synthesis"
+        assert label == "Visual Search"
+
+        vid_path, v_label = UtilityGeneratorService.generate_video(
+            prompt="Generate a video of tree",
+            output_path=tmp_path / "wiki_tree.avi",
+            duration_seconds=2,
+            fps=8,
+        )
+        assert vid_path.exists()
+        assert v_label == "Cinematic Motion Video"
 
 
 def test_chat_bubble_renders_inline_image_and_video_previews(tmp_path):

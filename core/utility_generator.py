@@ -8,6 +8,7 @@ Provides instant, 100% offline-capable generation of:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import io
 import math
@@ -652,72 +653,177 @@ class UtilityGeneratorService:
         return output_path
 
     @staticmethod
-    def _fetch_free_ai_image(prompt: str, width: int, height: int) -> Optional[Image.Image]:
-        """Tries zero-key AI image synthesis and Wikimedia Commons fallback; returns PIL Image or None."""
-        clean = UtilityGeneratorService._clean_media_prompt(prompt)
-        if not clean or clean.lower() in ("random", "something", "anything", "art"):
-            return None
+    def _download_valid_image(url: str, headers: dict, timeout: float = 6.0) -> Optional[Image.Image]:
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status_code == 200 and "image" in ctype and len(resp.content) > 256:
+                img = Image.open(io.BytesIO(resp.content))
+                img.load()
+                return img.convert("RGB")
+        except Exception:
+            pass
+        return None
 
-        headers = {
+    @classmethod
+    def _fetch_media_images(
+        cls,
+        prompt: str,
+        width: int,
+        height: int,
+        max_images: int = 1,
+    ) -> Tuple[List[Image.Image], str]:
+        """
+        Fetches AI-generated or real high-resolution photographs in parallel:
+        - Pollinations AI (fast 8s window)
+        - Wikipedia PageImages (iconic subject photo, <1s)
+        - Wikimedia Commons bitmap photos (skipping diagrams/charts unless asked)
+        """
+        clean = cls._clean_media_prompt(prompt)
+        if not clean or clean.lower() in ("random", "something", "anything", "art"):
+            return [], ""
+
+        browser_headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             )
         }
+        wiki_headers = {"User-Agent": "FridayAIAssistant/1.3 (https://github.com/atuldangii/Friday)"}
+        q_lower = clean.lower()
+        wants_diagram = any(w in q_lower for w in ("diagram", "chart", "graph", "map", "logo", "flag", "icon"))
+        q_words = [w for w in re.findall(r"[a-z0-9]+", q_lower) if len(w) >= 2]
 
-        # 1. Pollinations AI image generation (Flux, then default model)
-        for params in (
-            {"width": width, "height": height, "model": "flux", "nologo": "true"},
-            {"width": width, "height": height, "nologo": "true"},
-        ):
-            try:
-                url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(clean)}"
-                resp = requests.get(url, params=params, headers=headers, timeout=14.0)
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                if resp.status_code == 200 and "image" in ctype and len(resp.content) > 256:
-                    img = Image.open(io.BytesIO(resp.content))
-                    img.load()
-                    return img.convert("RGB")
-            except Exception:
-                continue
-
-        # 2. Wikimedia Commons silent real-image fallback (for concrete nouns like "tree", "lion", "eiffel tower")
-        try:
-            wiki_resp = requests.get(
-                "https://commons.wikimedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrnamespace": "6",
-                    "gsrsearch": f"{clean} filetype:bitmap",
-                    "gsrlimit": "3",
-                    "prop": "imageinfo",
-                    "iiprop": "url|mime",
-                    "iiurlwidth": str(max(640, width)),
-                    "format": "json",
-                },
-                headers={"User-Agent": "FridayAIAssistant/1.3 (Windows Desktop)"},
-                timeout=4.5,
+        def _try_pollinations() -> Optional[Image.Image]:
+            url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(clean)}"
+            return cls._download_valid_image(
+                f"{url}?width={width}&height={height}&nologo=true",
+                headers=browser_headers,
+                timeout=8.0,
             )
-            if wiki_resp.status_code == 200:
-                pages = (wiki_resp.json().get("query") or {}).get("pages") or {}
+
+        def _try_wikipedia_pageimages() -> List[Image.Image]:
+            out: List[Image.Image] = []
+            try:
+                r = requests.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "generator": "search",
+                        "gsrsearch": clean,
+                        "gsrlimit": "4",
+                        "prop": "pageimages",
+                        "pithumbsize": str(max(800, width)),
+                        "format": "json",
+                    },
+                    headers=wiki_headers,
+                    timeout=4.5,
+                )
+                if r.status_code != 200:
+                    return out
+                pages = (r.json().get("query") or {}).get("pages") or {}
                 for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+                    title_lower = (page.get("title") or "").lower()
+                    if q_words and not any(w in title_lower for w in q_words):
+                        continue
+                    thumb = (page.get("thumbnail") or {}).get("source")
+                    if not thumb:
+                        continue
+                    img = cls._download_valid_image(thumb, headers=wiki_headers, timeout=5.0)
+                    if img is not None:
+                        out.append(img)
+                        if len(out) >= max_images:
+                            break
+            except Exception:
+                pass
+            return out
+
+        def _try_wikimedia_commons() -> List[Image.Image]:
+            out: List[Image.Image] = []
+            try:
+                r = requests.get(
+                    "https://commons.wikimedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "generator": "search",
+                        "gsrnamespace": "6",
+                        "gsrsearch": f"{clean} filetype:bitmap",
+                        "gsrlimit": "6",
+                        "prop": "imageinfo",
+                        "iiprop": "url|mime",
+                        "iiurlwidth": str(max(800, width)),
+                        "format": "json",
+                    },
+                    headers=wiki_headers,
+                    timeout=4.5,
+                )
+                if r.status_code != 200:
+                    return out
+                pages = (r.json().get("query") or {}).get("pages") or {}
+                for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+                    title_lower = (page.get("title") or "").lower()
+                    if not wants_diagram and any(
+                        bad in title_lower for bad in ("diagram", "chart", "graph", "binary", "theorem", "icon", "logo", "map")
+                    ):
+                        continue
                     infos = page.get("imageinfo") or []
                     if not infos:
+                        continue
+                    mime = (infos[0].get("mime") or "").lower()
+                    if mime and mime not in ("image/jpeg", "image/png", "image/webp"):
                         continue
                     img_url = infos[0].get("thumburl") or infos[0].get("url")
                     if not img_url:
                         continue
-                    img_dl = requests.get(img_url, headers=headers, timeout=6.0)
-                    ctype = (img_dl.headers.get("Content-Type") or "").lower()
-                    if img_dl.status_code == 200 and "image" in ctype and len(img_dl.content) > 256:
-                        img = Image.open(io.BytesIO(img_dl.content))
-                        img.load()
-                        return img.convert("RGB")
-        except Exception:
-            pass
+                    img = cls._download_valid_image(img_url, headers=wiki_headers, timeout=5.0)
+                    if img is not None:
+                        out.append(img)
+                        if len(out) >= max_images:
+                            break
+            except Exception:
+                pass
+            return out
 
-        return None
+        ai_img: Optional[Image.Image] = None
+        wiki_imgs: List[Image.Image] = []
+        commons_imgs: List[Image.Image] = []
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_poll = pool.submit(_try_pollinations)
+            f_wiki = pool.submit(_try_wikipedia_pageimages)
+            f_comm = pool.submit(_try_wikimedia_commons)
+            try:
+                ai_img = f_poll.result(timeout=9.0)
+            except Exception:
+                ai_img = None
+            try:
+                wiki_imgs = f_wiki.result(timeout=6.0)
+            except Exception:
+                wiki_imgs = []
+            try:
+                commons_imgs = f_comm.result(timeout=6.0)
+            except Exception:
+                commons_imgs = []
+
+        collected: List[Image.Image] = []
+        label = ""
+        if ai_img is not None:
+            collected.append(ai_img)
+            label = "AI Synthesis"
+        for im in wiki_imgs + commons_imgs:
+            if len(collected) >= max_images:
+                break
+            collected.append(im)
+            if not label:
+                label = "Visual Search"
+
+        return collected, label
+
+    @staticmethod
+    def _fetch_free_ai_image(prompt: str, width: int, height: int) -> Optional[Image.Image]:
+        """Backwards-compatible single-image helper."""
+        imgs, _ = UtilityGeneratorService._fetch_media_images(prompt, width, height, max_images=1)
+        return imgs[0] if imgs else None
 
     @classmethod
     def generate_art_image(
@@ -731,10 +837,10 @@ class UtilityGeneratorService:
     ) -> Tuple[Path, str]:
         """
         Generates a PNG image using a 3-tier pipeline:
-        1. Gemini Imagen (if GEMINI_API_KEY is configured)
-        2. Zero-key AI image generation (if online and prompt is descriptive)
+        1. Gemini Imagen / Gemini Image Gen (if GEMINI_API_KEY is configured)
+        2. Parallel AI image generation + Wikipedia/Wikimedia high-res photo retrieval
         3. Instant offline prompt-aware procedural scene renderer (always succeeds)
-        Returns (output_path, mode_or_accent).
+        Returns (output_path, engine_label).
         """
         if output_path is None:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -743,18 +849,18 @@ class UtilityGeneratorService:
 
         clean_prompt = cls._clean_media_prompt(prompt) or "futuristic glowing arc reactor abstract art"
 
-        # Tier 1: Cloud Imagen
+        # Tier 1: Cloud Imagen / Gemini Image
         if cloud_ai is not None and getattr(cloud_ai, "is_configured", lambda: False)():
             ok, _ = cloud_ai.generate_ai_image(clean_prompt, output_path)
             if ok and output_path.exists():
                 return output_path, "Gemini Imagen"
 
-        # Tier 2: Free online AI image for descriptive prompts
+        # Tier 2: Parallel AI / Wikipedia / Wikimedia real image
         if allow_network:
-            ai_img = cls._fetch_free_ai_image(clean_prompt, width=width, height=height)
-            if ai_img is not None:
-                ai_img.save(output_path, format="PNG")
-                return output_path, "AI Synthesis"
+            imgs, label = cls._fetch_media_images(clean_prompt, width=width, height=height, max_images=1)
+            if imgs:
+                imgs[0].save(output_path, format="PNG")
+                return output_path, label or "AI Synthesis"
 
         # Tier 3: Rich offline procedural scene
         stars = [
@@ -780,7 +886,7 @@ class UtilityGeneratorService:
     ) -> Tuple[Path, str]:
         """
         Generates a playable video (.mp4 via Veo when configured, or .avi/.gif locally).
-        Supports Ken Burns motion over AI-generated scenes or smooth procedural animation.
+        Supports multi-scene Ken Burns pan/zoom + crossfades or smooth procedural animation.
         """
         fmt = (output_format or "avi").lower().strip(".")
         if fmt not in ("avi", "gif", "mp4"):
@@ -806,22 +912,35 @@ class UtilityGeneratorService:
         total_frames = max(12, duration_seconds * fps)
         frames: List[Image.Image] = []
 
-        base_ai_img = cls._fetch_free_ai_image(clean_prompt, width=896, height=512) if allow_network else None
-        if base_ai_img is not None:
-            # Smooth Ken Burns zoom & pan across the generated scene
-            bw, bh = base_ai_img.size
-            for i in range(total_frames):
-                t = i / max(1, total_frames - 1)
-                zoom = 1.0 + 0.14 * t
-                crop_w = int(bw / zoom)
-                crop_h = int(bh / zoom)
-                x0 = int((bw - crop_w) * (0.25 + 0.5 * t))
+        scenes, label = cls._fetch_media_images(clean_prompt, width=896, height=512, max_images=3) if allow_network else ([], "")
+        if scenes:
+            # Multi-scene Ken Burns zoom/pan with smooth crossfades between scenes
+            num_scenes = len(scenes)
+            frames_per_scene = max(1, total_frames // num_scenes)
+
+            def _ken_burns_frame(base_img: Image.Image, local_t: float, direction: int) -> Image.Image:
+                bw, bh = base_img.size
+                zoom = 1.0 + 0.16 * local_t
+                crop_w = max(64, int(bw / zoom))
+                crop_h = max(64, int(bh / zoom))
+                pan = local_t if direction % 2 == 0 else (1.0 - local_t)
+                x0 = int((bw - crop_w) * (0.15 + 0.7 * pan))
                 y0 = int((bh - crop_h) * 0.5)
-                fr = base_ai_img.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize(
+                return base_img.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize(
                     (width, height), Image.Resampling.BILINEAR
                 )
+
+            for i in range(total_frames):
+                scene_idx = min(num_scenes - 1, i // frames_per_scene)
+                local_t = (i % frames_per_scene) / max(1, frames_per_scene - 1)
+                fr = _ken_burns_frame(scenes[scene_idx], local_t, scene_idx)
+                # Crossfade last 4 frames of a scene into the next scene
+                if scene_idx + 1 < num_scenes and (i % frames_per_scene) >= max(0, frames_per_scene - 4):
+                    alpha = ((i % frames_per_scene) - max(0, frames_per_scene - 4) + 1) / 5.0
+                    nxt = _ken_burns_frame(scenes[scene_idx + 1], 0.0, scene_idx + 1)
+                    fr = Image.blend(fr, nxt, min(1.0, max(0.0, alpha)))
                 frames.append(fr)
-            engine_label = "AI Motion Video"
+            engine_label = "AI Motion Video" if label == "AI Synthesis" else "Cinematic Motion Video"
         else:
             stars = [
                 (secrets.randbelow(width), secrets.randbelow(height), 1 + secrets.randbelow(2))
