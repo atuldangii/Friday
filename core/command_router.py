@@ -18,6 +18,7 @@ from ai.tool_schemas import (
     FridayAction,
     GenerateImageAction,
     GenerateQrAction,
+    GenerateVideoAction,
     LaunchAppAction,
     MediaControlAction,
     NavigateWebsiteAction,
@@ -520,8 +521,16 @@ class CommandRouter:
                 payload = None
             return GenerateQrAction(data=payload)
 
-        if re.search(r"\b(?:image|wallpaper|gradient|picture)\b", cmd_lower) and re.search(
-            r"\b(?:generate|create|make|give|provide|draw)\b", cmd_lower
+        if re.search(r"\b(?:video|clip|animation|gif)\b", cmd_lower) and re.search(
+            r"\b(?:generate|create|make|give|provide|render|produce|animate)\b", cmd_lower
+        ):
+            dur_m = re.search(r"\b(\d{1,2})\s*(?:sec|second|s)s?\b", cmd_lower)
+            dur = int(dur_m.group(1)) if dur_m else 3
+            fmt = "gif" if "gif" in cmd_lower else ("mp4" if "mp4" in cmd_lower else "avi")
+            return GenerateVideoAction(prompt=cmd, duration_seconds=dur, output_format=fmt)
+
+        if re.search(r"\b(?:image|wallpaper|gradient|picture|photo|artwork)\b", cmd_lower) and re.search(
+            r"\b(?:generate|create|make|give|provide|draw|render)\b", cmd_lower
         ) and "screen" not in cmd_lower:
             return GenerateImageAction(prompt=cmd)
 

@@ -16,6 +16,7 @@ from ai.tool_schemas import (
     FridayAction,
     GenerateImageAction,
     GenerateQrAction,
+    GenerateVideoAction,
     LaunchAppAction,
     MediaControlAction,
     NavigateWebsiteAction,
@@ -464,12 +465,30 @@ class FridayCore:
 
             elif action_type == "generate_image":
                 assert isinstance(action, GenerateImageAction)
-                img_path, accent_hex = UtilityGeneratorService.generate_art_image(prompt=action.prompt)
+                img_path, engine_label = UtilityGeneratorService.generate_art_image(
+                    prompt=action.prompt,
+                    cloud_ai=self.cloud_ai,
+                )
                 self.file_ctrl.open_path(str(img_path))
                 success = True
                 message = (
-                    f"Created custom image '{img_path.name}' (accent {accent_hex}) "
+                    f"Created image '{img_path.name}' via {engine_label} "
                     f"at {img_path}."
+                )
+
+            elif action_type == "generate_video":
+                assert isinstance(action, GenerateVideoAction)
+                vid_path, engine_label = UtilityGeneratorService.generate_video(
+                    prompt=action.prompt,
+                    duration_seconds=action.duration_seconds,
+                    output_format=action.output_format,
+                    cloud_ai=self.cloud_ai,
+                )
+                self.file_ctrl.open_path(str(vid_path))
+                success = True
+                message = (
+                    f"Generated {action.duration_seconds}s video '{vid_path.name}' via {engine_label} "
+                    f"at {vid_path}."
                 )
 
             elif action_type == "chat_response":

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 
-from ai.tool_schemas import GenerateImageAction, GenerateQrAction
+from ai.tool_schemas import GenerateImageAction, GenerateQrAction, GenerateVideoAction
 from core.assistant import FridayCore
 from core.command_router import CommandRouter
 from core.deliberative_engine import DeliberativeReasoningEngine
@@ -52,17 +52,82 @@ def test_random_qr_and_art_image_generation(tmp_path):
     assert qr_path.exists()
     assert payload.startswith("https://friday-ai.local/qr/")
 
-    art_path, accent = UtilityGeneratorService.generate_art_image(
+    art_path, engine_label = UtilityGeneratorService.generate_art_image(
         prompt="create a blue cyber wallpaper image",
         output_path=tmp_path / "art.png",
+        allow_network=False,
     )
     assert art_path.exists()
-    assert accent.startswith("#")
+    assert engine_label == "Procedural Studio"
     with Image.open(art_path) as im:
         assert im.size == (800, 500)
 
 
-def test_command_router_qr_and_image_routing():
+def test_offline_procedural_mjpeg_avi_and_gif_video_generation(tmp_path):
+    """Verifies pure-Python MJPEG AVI container structure and animated GIF generation."""
+    avi_path, engine_label = UtilityGeneratorService.generate_video(
+        prompt="generate a sunset over mountains video",
+        output_path=tmp_path / "sunset.avi",
+        duration_seconds=2,
+        fps=8,
+        output_format="avi",
+        allow_network=False,
+    )
+    assert avi_path.exists()
+    assert engine_label == "Procedural Motion Engine"
+    raw = avi_path.read_bytes()
+    assert raw[:4] == b"RIFF"
+    assert raw[8:12] == b"AVI "
+    assert b"hdrl" in raw and b"MJPG" in raw and b"movi" in raw and b"idx1" in raw
+    # Verify at least one valid embedded JPEG frame inside movi
+    first_dc = raw.find(b"00dc")
+    assert first_dc != -1
+    frame_len = int.from_bytes(raw[first_dc + 4 : first_dc + 8], "little")
+    jpeg_bytes = raw[first_dc + 8 : first_dc + 8 + frame_len]
+    assert jpeg_bytes[:2] == b"\xff\xd8"
+
+    gif_path, gif_label = UtilityGeneratorService.generate_video(
+        prompt="generate a glowing arc reactor gif",
+        output_path=tmp_path / "reactor.gif",
+        duration_seconds=2,
+        fps=8,
+        output_format="gif",
+        allow_network=False,
+    )
+    assert gif_path.exists()
+    with Image.open(gif_path) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) >= 12
+
+
+def test_tiered_ai_image_and_ken_burns_video(tmp_path):
+    """Verifies AI image tier and Ken Burns motion video over an AI-generated scene."""
+    import io
+
+    sample_img = Image.new("RGB", (512, 512), (255, 121, 0))
+    buf = io.BytesIO()
+    sample_img.save(buf, format="PNG")
+    fake_resp = MagicMock(status_code=200, headers={"Content-Type": "image/png"}, content=buf.getvalue())
+
+    with patch("core.utility_generator.requests.get", return_value=fake_resp):
+        img_path, label = UtilityGeneratorService.generate_art_image(
+            prompt="cyberpunk city skyline",
+            output_path=tmp_path / "ai_city.png",
+        )
+        assert img_path.exists()
+        assert label == "AI Synthesis"
+
+        vid_path, v_label = UtilityGeneratorService.generate_video(
+            prompt="cyberpunk city skyline",
+            output_path=tmp_path / "ai_city.avi",
+            duration_seconds=2,
+            fps=8,
+        )
+        assert vid_path.exists()
+        assert v_label == "AI Motion Video"
+
+
+def test_command_router_qr_image_and_video_routing():
     router = CommandRouter()
 
     a1 = router.route("provide me a random qr code image")
@@ -79,6 +144,15 @@ def test_command_router_qr_and_image_routing():
 
     a4 = router.route("generate a blue gradient wallpaper image")
     assert isinstance(a4, GenerateImageAction)
+
+    a5 = router.route("create a 5 second video of ocean waves")
+    assert isinstance(a5, GenerateVideoAction)
+    assert a5.duration_seconds == 5
+    assert a5.output_format == "avi"
+
+    a6 = router.route("make an animated gif of a space galaxy")
+    assert isinstance(a6, GenerateVideoAction)
+    assert a6.output_format == "gif"
 
 
 def test_friday_core_provides_random_qr_image_end_to_end(tmp_path):
@@ -108,6 +182,31 @@ def test_what_is_qr_code_remains_informational():
     with patch.object(engine.knowledge, "_fetch_live_general_knowledge", return_value=None):
         res = engine.deliberate("what is a qr code?")
         assert res.intent == "conversation"
+
+        res_vid = engine.deliberate("what is a video codec?")
+        assert res_vid.intent == "conversation"
+
+
+def test_friday_core_generates_video_end_to_end(tmp_path):
+    core = FridayCore()
+    core.tts = MagicMock()
+    core.file_ctrl.open_path = MagicMock(return_value=(True, "Opened"))
+
+    target_avi = tmp_path / "e2e_video.avi"
+    orig_vid = UtilityGeneratorService.generate_video
+
+    def _vid_in_tmp(**kwargs):
+        kwargs["output_path"] = target_avi
+        kwargs["allow_network"] = False
+        kwargs["fps"] = 8
+        return orig_vid(**kwargs)
+
+    with patch("core.assistant.UtilityGeneratorService.generate_video", side_effect=_vid_in_tmp):
+        reply = core.process_command("create a 2 second video of a glowing arc reactor")
+
+    assert target_avi.exists()
+    assert "Generated 2s video" in reply
+    core.file_ctrl.open_path.assert_called_once_with(str(target_avi))
 
 
 def test_instant_utilities_passwords_pins_uuid_random():

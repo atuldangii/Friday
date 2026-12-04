@@ -156,6 +156,14 @@ class GenerateImageAction(BaseToolAction):
     risk_level: RiskLevel = RiskLevel.LOW
 
 
+class GenerateVideoAction(BaseToolAction):
+    action_type: Literal["generate_video"] = "generate_video"
+    prompt: str = Field(default="", description="Visual prompt for video/animation generation")
+    duration_seconds: int = Field(default=3, description="Duration in seconds (2-10)")
+    output_format: str = Field(default="avi", description="Output format: avi, gif, or mp4")
+    risk_level: RiskLevel = RiskLevel.LOW
+
+
 FridayAction = Union[
     LaunchAppAction,
     WebSearchAction,
@@ -175,4 +183,5 @@ FridayAction = Union[
     ConversationalResponseAction,
     GenerateQrAction,
     GenerateImageAction,
+    GenerateVideoAction,
 ]

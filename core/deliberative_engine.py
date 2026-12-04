@@ -472,7 +472,8 @@ class DeliberativeReasoningEngine:
             r"\b(?:what is)\s+[0-9]+(?:\.[0-9]+)?\s*[\+\-\*\/x]\s*[0-9]+",
             r"\b(?:write|draft|type)\s+(?:a\s+)?(?:short\s+)?note\b",
             r"\b(?:generate|create|make|give|provide|show|build|draw)\b.*\bqr\s*code\b",
-            r"\b(?:generate|create|make|give|provide|draw)\b.*\b(?:image|wallpaper|gradient|picture)\b",
+            r"\b(?:generate|create|make|give|provide|render|produce|animate)\b.*\b(?:video|clip|animation|gif)\b",
+            r"\b(?:generate|create|make|give|provide|draw|render)\b.*\b(?:image|wallpaper|gradient|picture|photo|artwork)\b",
         ]
         is_explicit_desktop_action = (
             (not is_informational_question or is_screen_or_math)

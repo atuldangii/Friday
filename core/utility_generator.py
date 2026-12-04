@@ -9,16 +9,20 @@ Provides instant, 100% offline-capable generation of:
 from __future__ import annotations
 
 from datetime import datetime
+import io
 import math
 from pathlib import Path
 import random
 import re
 import secrets
 import string
-from typing import List, Optional, Tuple
+import struct
+from typing import Any, List, Optional, Tuple
+import urllib.parse
 import uuid
 
 from PIL import Image, ImageDraw
+import requests
 
 from config.constants import DATA_DIR
 
@@ -388,56 +392,382 @@ class UtilityGeneratorService:
         return output_path, payload
 
     @staticmethod
-    def generate_art_image(
-        prompt: str = "",
-        output_path: Optional[Path] = None,
-        width: int = 800,
-        height: int = 500,
-    ) -> Tuple[Path, str]:
-        """Generates a crisp abstract/gradient sci-fi PNG image locally via Pillow."""
-        p_lower = (prompt or "").lower()
+    def _clean_media_prompt(prompt: str) -> str:
+        q = (prompt or "").strip()
+        q = re.sub(
+            r"^(?:hey\s+friday|friday|please|can\s+you|could\s+you)\s+",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        q = re.sub(
+            r"^(?:generate|create|make|give\s+me|provide\s+me|render|produce|draw|animate)\s+(?:a\s+|an\s+)?",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        q = re.sub(
+            r"^(?:\d+\s*(?:sec|second|s)s?\s+)?(?:image|picture|wallpaper|photo|art|video|clip|animation|gif)\s*(?:of|about|showing|with)?\s*",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip(" .!?")
+        return q
 
-        # Choose palette based on prompt cues or random vibrant Stark/cyberpunk tones
+    @staticmethod
+    def _render_procedural_frame(
+        prompt: str,
+        width: int,
+        height: int,
+        phase: float = 0.0,
+        stars: Optional[List[Tuple[int, int, int]]] = None,
+    ) -> Image.Image:
+        """Renders a prompt-aware procedural frame (used for both offline images and animated videos)."""
+        p_lower = (prompt or "").lower()
         palettes = [
-            ((10, 12, 20), (255, 121, 0), (255, 180, 60)),     # FRIDAY Stark Orange
-            ((12, 20, 38), (0, 180, 255), (120, 240, 255)),    # Cyber Cyan
-            ((24, 12, 36), (168, 85, 247), (236, 72, 153)),    # Neon Violet
+            ((10, 12, 22), (255, 121, 0), (255, 190, 75)),     # FRIDAY Stark Orange
+            ((8, 18, 38), (0, 185, 255), (140, 240, 255)),     # Cyber Cyan
+            ((22, 10, 38), (168, 85, 247), (244, 114, 182)),   # Neon Nebula
             ((8, 28, 24), (16, 185, 129), (110, 231, 183)),    # Emerald Matrix
+            ((36, 14, 28), (249, 115, 22), (253, 224, 71)),    # Golden Sunset
         ]
-        if any(w in p_lower for w in ("blue", "cyan", "ocean", "sky")):
+
+        is_sunset = any(w in p_lower for w in ("sunset", "sunrise", "mountain", "sun", "orange", "gold"))
+        is_ocean = any(w in p_lower for w in ("ocean", "sea", "wave", "water", "blue", "sky"))
+        is_space = any(w in p_lower for w in ("space", "galaxy", "star", "cosmos", "nebula", "planet", "purple"))
+        is_nature = any(w in p_lower for w in ("forest", "green", "nature", "emerald", "matrix"))
+
+        if is_sunset:
+            c_bg, c1, c2 = palettes[4]
+        elif is_ocean:
             c_bg, c1, c2 = palettes[1]
-        elif any(w in p_lower for w in ("purple", "violet", "pink", "space")):
+        elif is_space:
             c_bg, c1, c2 = palettes[2]
-        elif any(w in p_lower for w in ("green", "emerald", "forest")):
+        elif is_nature:
             c_bg, c1, c2 = palettes[3]
-        elif any(w in p_lower for w in ("orange", "gold", "stark", "friday")):
+        elif any(w in p_lower for w in ("stark", "friday", "arc", "reactor", "cyber", "neon")):
             c_bg, c1, c2 = palettes[0]
         else:
-            c_bg, c1, c2 = random.choice(palettes)
+            # Deterministic palette choice for consistent multi-frame video, random if static
+            idx = abs(hash(p_lower)) % len(palettes) if p_lower else 0
+            c_bg, c1, c2 = palettes[idx]
 
         img = Image.new("RGB", (width, height), c_bg)
         draw = ImageDraw.Draw(img)
 
-        # Smooth diagonal gradient bands
+        # Vertical smooth gradient
         for y in range(height):
             t = y / max(1, height - 1)
-            r = int(c_bg[0] * (1 - t * 0.45) + c1[0] * (t * 0.45))
-            g = int(c_bg[1] * (1 - t * 0.45) + c1[1] * (t * 0.45))
-            b = int(c_bg[2] * (1 - t * 0.45) + c1[2] * (t * 0.45))
-            draw.line([(0, y), (width, y)], fill=(r, g, b))
+            r = int(c_bg[0] * (1 - t * 0.55) + c1[0] * (t * 0.55))
+            g = int(c_bg[1] * (1 - t * 0.55) + c1[1] * (t * 0.55))
+            b = int(c_bg[2] * (1 - t * 0.55) + c1[2] * (t * 0.55))
+            draw.line([(0, y), (width, y)], fill=(min(255, r), min(255, g), min(255, b)))
 
-        # Geometric concentric arcs & rings
         cx, cy = width // 2, height // 2
-        for idx, rad in enumerate(range(60, min(width, height) // 2, 36)):
-            col = c2 if idx % 2 == 0 else c1
-            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=col, width=2)
+
+        if is_sunset:
+            # Glowing sun + layered mountains
+            sun_y = int(height * (0.48 + 0.03 * math.sin(phase * 2 * math.pi)))
+            sun_r = min(width, height) // 5
+            draw.ellipse([cx - sun_r, sun_y - sun_r, cx + sun_r, sun_y + sun_r], fill=c2)
+            pts_back = [(0, height)]
+            for x in range(0, width + 40, 40):
+                my = int(height * 0.62 - 45 * abs(math.sin(x * 0.008 + 0.5)))
+                pts_back.append((x, my))
+            pts_back.append((width, height))
+            draw.polygon(pts_back, fill=(45, 22, 42))
+            pts_front = [(0, height)]
+            for x in range(0, width + 30, 30):
+                my = int(height * 0.74 - 35 * abs(math.cos(x * 0.011)))
+                pts_front.append((x, my))
+            pts_front.append((width, height))
+            draw.polygon(pts_front, fill=(20, 10, 24))
+        elif is_ocean:
+            # Animated wave crests
+            for layer in range(4):
+                y_base = int(height * (0.48 + layer * 0.11))
+                pts = [(0, height)]
+                for x in range(0, width + 20, 20):
+                    wy = y_base + int(14 * math.sin(x * 0.02 + phase * 2 * math.pi * (layer + 1) * 0.5 + layer))
+                    pts.append((x, wy))
+                pts.append((width, height))
+                shade = (
+                    max(0, c_bg[0] + layer * 8),
+                    min(255, c_bg[1] + layer * 32),
+                    min(255, c1[2] - layer * 25),
+                )
+                draw.polygon(pts, fill=shade)
+        else:
+            # Starfield + rotating HUD / orbital rings
+            if stars:
+                for sx, sy, sr in stars:
+                    px = int((sx + phase * width * 0.25) % width)
+                    draw.ellipse([px - sr, sy - sr, px + sr, sy + sr], fill=c2)
+            base_rad = min(width, height) // 7
+            for idx in range(1, 5):
+                rad = base_rad + idx * 32 + int(6 * math.sin(phase * 2 * math.pi + idx))
+                col = c2 if idx % 2 == 0 else c1
+                start_deg = int((phase * 360 * (1 if idx % 2 == 0 else -1)) % 360)
+                draw.arc([cx - rad, cy - rad, cx + rad, cy + rad], start=start_deg, end=start_deg + 130, fill=col, width=3)
+                draw.arc([cx - rad, cy - rad, cx + rad, cy + rad], start=start_deg + 180, end=start_deg + 310, fill=col, width=3)
+            # Core diamond
+            d = 18 + int(4 * math.sin(phase * 2 * math.pi))
+            draw.polygon([(cx, cy - d), (cx + d, cy), (cx, cy + d), (cx - d, cy)], fill=c2)
+
+        return img
+
+    @staticmethod
+    def _write_mjpeg_avi(frames: List[Image.Image], output_path: Path, fps: int = 16) -> Path:
+        """Writes a standard RIFF/AVI 1.0 MJPEG video file playable natively on Windows."""
+        if not frames:
+            raise ValueError("Cannot write AVI with 0 frames.")
+
+        width, height = frames[0].size
+        jpeg_frames: List[bytes] = []
+        max_frame_size = 0
+        for fr in frames:
+            buf = io.BytesIO()
+            fr.convert("RGB").save(buf, format="JPEG", quality=85)
+            jb = buf.getvalue()
+            jpeg_frames.append(jb)
+            if len(jb) > max_frame_size:
+                max_frame_size = len(jb)
+
+        num_frames = len(jpeg_frames)
+        usec_per_frame = int(1_000_000 / max(1, fps))
+
+        # Build 'avih' (56 bytes)
+        avih_data = struct.pack(
+            "<14I",
+            usec_per_frame,         # dwMicroSecPerFrame
+            max_frame_size * fps,   # dwMaxBytesPerSec
+            0,                      # dwPaddingGranularity
+            0x10,                   # dwFlags (AVIF_HASINDEX)
+            num_frames,             # dwTotalFrames
+            0,                      # dwInitialFrames
+            1,                      # dwStreams
+            max_frame_size,         # dwSuggestedBufferSize
+            width,                  # dwWidth
+            height,                 # dwHeight
+            0, 0, 0, 0,             # dwReserved[4]
+        )
+        avih_chunk = b"avih" + struct.pack("<I", len(avih_data)) + avih_data
+
+        # Build 'strh' (56 bytes)
+        strh_data = struct.pack(
+            "<4s4sIHHIIIIIIIIhhhh",
+            b"vids",        # fccType
+            b"MJPG",        # fccHandler
+            0,              # dwFlags
+            0,              # wPriority
+            0,              # wLanguage
+            0,              # dwInitialFrames
+            1,              # dwScale
+            fps,            # dwRate
+            0,              # dwStart
+            num_frames,     # dwLength
+            max_frame_size, # dwSuggestedBufferSize
+            10000,          # dwQuality
+            0,              # dwSampleSize
+            0, 0, width, height,  # rcFrame
+        )
+        strh_chunk = b"strh" + struct.pack("<I", len(strh_data)) + strh_data
+
+        # Build 'strf' (BITMAPINFOHEADER, 40 bytes)
+        strf_data = struct.pack(
+            "<IiiHH4sIiiII",
+            40,                     # biSize
+            width,                  # biWidth
+            height,                 # biHeight
+            1,                      # biPlanes
+            24,                     # biBitCount
+            b"MJPG",                # biCompression
+            width * height * 3,     # biSizeImage
+            0, 0, 0, 0,             # pels/colors
+        )
+        strf_chunk = b"strf" + struct.pack("<I", len(strf_data)) + strf_data
+
+        strl_body = b"strl" + strh_chunk + strf_chunk
+        strl_list = b"LIST" + struct.pack("<I", len(strl_body)) + strl_body
+
+        hdrl_body = b"hdrl" + avih_chunk + strl_list
+        hdrl_list = b"LIST" + struct.pack("<I", len(hdrl_body)) + hdrl_body
+
+        # Build 'movi' body and 'idx1'
+        movi_chunks = bytearray()
+        idx1_entries = bytearray()
+        offset = 4  # Relative to start of 'movi' fourcc
+        for jb in jpeg_frames:
+            chunk_hdr = b"00dc" + struct.pack("<I", len(jb))
+            movi_chunks.extend(chunk_hdr)
+            movi_chunks.extend(jb)
+            if len(jb) % 2 == 1:
+                movi_chunks.append(0)
+            idx1_entries.extend(struct.pack("<4sIII", b"00dc", 0x10, offset, len(jb)))
+            offset += 8 + len(jb) + (len(jb) % 2)
+
+        movi_list = b"LIST" + struct.pack("<I", 4 + len(movi_chunks)) + b"movi" + bytes(movi_chunks)
+        idx1_chunk = b"idx1" + struct.pack("<I", len(idx1_entries)) + bytes(idx1_entries)
+
+        riff_body = b"AVI " + hdrl_list + movi_list + idx1_chunk
+        riff_file = b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(riff_file)
+        return output_path
+
+    @staticmethod
+    def _fetch_free_ai_image(prompt: str, width: int, height: int) -> Optional[Image.Image]:
+        """Tries zero-key AI image synthesis for descriptive prompts; returns PIL Image or None."""
+        clean = UtilityGeneratorService._clean_media_prompt(prompt)
+        if not clean or clean.lower() in ("random", "something", "anything", "art"):
+            return None
+        try:
+            url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(clean)}"
+            resp = requests.get(
+                url,
+                params={"width": width, "height": height, "nologo": "true"},
+                headers={"User-Agent": "FridayAIAssistant/1.3"},
+                timeout=10.0,
+            )
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status_code == 200 and "image" in ctype and len(resp.content) > 256:
+                img = Image.open(io.BytesIO(resp.content))
+                img.load()
+                return img.convert("RGB")
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def generate_art_image(
+        cls,
+        prompt: str = "",
+        output_path: Optional[Path] = None,
+        width: int = 800,
+        height: int = 500,
+        cloud_ai: Any = None,
+        allow_network: bool = True,
+    ) -> Tuple[Path, str]:
+        """
+        Generates a PNG image using a 3-tier pipeline:
+        1. Gemini Imagen (if GEMINI_API_KEY is configured)
+        2. Zero-key AI image generation (if online and prompt is descriptive)
+        3. Instant offline prompt-aware procedural scene renderer (always succeeds)
+        Returns (output_path, mode_or_accent).
+        """
+        if output_path is None:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_path = GENERATED_DIR / f"friday_image_{ts}_{secrets.token_hex(2)}.png"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        clean_prompt = cls._clean_media_prompt(prompt) or "futuristic glowing arc reactor abstract art"
+
+        # Tier 1: Cloud Imagen
+        if cloud_ai is not None and getattr(cloud_ai, "is_configured", lambda: False)():
+            ok, _ = cloud_ai.generate_ai_image(clean_prompt, output_path)
+            if ok and output_path.exists():
+                return output_path, "Gemini Imagen"
+
+        # Tier 2: Free online AI image for descriptive prompts
+        if allow_network:
+            ai_img = cls._fetch_free_ai_image(clean_prompt, width=width, height=height)
+            if ai_img is not None:
+                ai_img.save(output_path, format="PNG")
+                return output_path, "AI Synthesis"
+
+        # Tier 3: Rich offline procedural scene
+        stars = [
+            (secrets.randbelow(width), secrets.randbelow(height), 1 + secrets.randbelow(2))
+            for _ in range(45)
+        ]
+        img = cls._render_procedural_frame(prompt, width=width, height=height, phase=0.15, stars=stars)
+        img.save(output_path, format="PNG")
+        return output_path, "Procedural Studio"
+
+    @classmethod
+    def generate_video(
+        cls,
+        prompt: str = "",
+        output_path: Optional[Path] = None,
+        duration_seconds: int = 3,
+        fps: int = 16,
+        output_format: str = "avi",
+        width: int = 640,
+        height: int = 360,
+        cloud_ai: Any = None,
+        allow_network: bool = True,
+    ) -> Tuple[Path, str]:
+        """
+        Generates a playable video (.mp4 via Veo when configured, or .avi/.gif locally).
+        Supports Ken Burns motion over AI-generated scenes or smooth procedural animation.
+        """
+        fmt = (output_format or "avi").lower().strip(".")
+        if fmt not in ("avi", "gif", "mp4"):
+            fmt = "avi"
+
+        clean_prompt = cls._clean_media_prompt(prompt) or "glowing futuristic arc reactor energy waves"
+        duration_seconds = max(2, min(10, int(duration_seconds)))
 
         if output_path is None:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = GENERATED_DIR / f"friday_art_{ts}_{secrets.token_hex(2)}.png"
+            ext = "mp4" if (cloud_ai and getattr(cloud_ai, "is_configured", lambda: False)() and fmt == "mp4") else fmt
+            output_path = GENERATED_DIR / f"friday_video_{ts}_{secrets.token_hex(2)}.{ext}"
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        img.save(output_path, format="PNG")
-        return output_path, f"#{c1[0]:02X}{c1[1]:02X}{c1[2]:02X}"
+
+        # Tier 1: Gemini Veo when configured
+        if cloud_ai is not None and getattr(cloud_ai, "is_configured", lambda: False)() and fmt != "gif":
+            mp4_target = output_path.with_suffix(".mp4")
+            ok, _ = cloud_ai.generate_ai_video(clean_prompt, mp4_target)
+            if ok and mp4_target.exists():
+                return mp4_target, "Gemini Veo"
+
+        # Tier 2 / 3: Render smooth animated frames
+        total_frames = max(12, duration_seconds * fps)
+        frames: List[Image.Image] = []
+
+        base_ai_img = cls._fetch_free_ai_image(clean_prompt, width=896, height=512) if allow_network else None
+        if base_ai_img is not None:
+            # Smooth Ken Burns zoom & pan across the generated scene
+            bw, bh = base_ai_img.size
+            for i in range(total_frames):
+                t = i / max(1, total_frames - 1)
+                zoom = 1.0 + 0.14 * t
+                crop_w = int(bw / zoom)
+                crop_h = int(bh / zoom)
+                x0 = int((bw - crop_w) * (0.25 + 0.5 * t))
+                y0 = int((bh - crop_h) * 0.5)
+                fr = base_ai_img.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize(
+                    (width, height), Image.Resampling.BILINEAR
+                )
+                frames.append(fr)
+            engine_label = "AI Motion Video"
+        else:
+            stars = [
+                (secrets.randbelow(width), secrets.randbelow(height), 1 + secrets.randbelow(2))
+                for _ in range(45)
+            ]
+            for i in range(total_frames):
+                phase = i / float(total_frames)
+                frames.append(
+                    cls._render_procedural_frame(prompt, width=width, height=height, phase=phase, stars=stars)
+                )
+            engine_label = "Procedural Motion Engine"
+
+        if fmt == "gif":
+            gif_path = output_path.with_suffix(".gif")
+            frames[0].save(
+                gif_path,
+                save_all=True,
+                append_images=frames[1:],
+                duration=int(1000 / max(1, fps)),
+                loop=0,
+            )
+            return gif_path, engine_label
+
+        avi_path = output_path.with_suffix(".avi")
+        cls._write_mjpeg_avi(frames, avi_path, fps=fps)
+        return avi_path, engine_label
 
     @staticmethod
     def try_instant_utility(query: str) -> Optional[Tuple[str, str]]:

@@ -164,3 +164,64 @@ class CloudAIClient:
             return False, "Failed to analyze screen image."
         except Exception as e:
             return False, f"Vision analysis error: {str(e)}"
+
+    def generate_ai_image(self, prompt: str, output_path: Path) -> Tuple[bool, str]:
+        """Generates a high-resolution image via Google Imagen when Gemini API key is configured."""
+        if not self.is_configured() or self.settings.get("ai.provider", "gemini") != "gemini":
+            return False, "Gemini API key not configured."
+
+        try:
+            from google import genai
+            from google.genai import types
+
+            api_key = self.settings.get("ai.gemini_api_key") or os.getenv("GEMINI_API_KEY")
+            client = genai.Client(api_key=api_key)
+            result = client.models.generate_images(
+                model="imagen-3.0-generate-002",
+                prompt=prompt,
+                config=types.GenerateImagesConfig(
+                    number_of_images=1,
+                    output_mime_type="image/png",
+                ),
+            )
+            generated = getattr(result, "generated_images", None) or []
+            if generated and getattr(generated[0], "image", None) and generated[0].image.image_bytes:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(generated[0].image.image_bytes)
+                return True, str(output_path)
+            return False, "No image returned by Imagen."
+        except Exception as e:
+            return False, f"Imagen error: {str(e)}"
+
+    def generate_ai_video(self, prompt: str, output_path: Path, timeout_seconds: int = 90) -> Tuple[bool, str]:
+        """Generates an MP4 video via Google Veo when Gemini API key is configured."""
+        if not self.is_configured() or self.settings.get("ai.provider", "gemini") != "gemini":
+            return False, "Gemini API key not configured."
+
+        try:
+            import time
+            from google import genai
+
+            api_key = self.settings.get("ai.gemini_api_key") or os.getenv("GEMINI_API_KEY")
+            client = genai.Client(api_key=api_key)
+            operation = client.models.generate_videos(
+                model="veo-2.0-generate-001",
+                prompt=prompt,
+            )
+            deadline = time.time() + timeout_seconds
+            while not getattr(operation, "done", False):
+                if time.time() > deadline:
+                    return False, "Video generation timed out."
+                time.sleep(3)
+                operation = client.operations.get(operation)
+
+            resp = getattr(operation, "response", None)
+            videos = getattr(resp, "generated_videos", None) or []
+            if videos and getattr(videos[0], "video", None):
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                client.files.download(file=videos[0].video)
+                videos[0].video.save(str(output_path))
+                return True, str(output_path)
+            return False, "No video returned by Veo."
+        except Exception as e:
+            return False, f"Veo error: {str(e)}"
