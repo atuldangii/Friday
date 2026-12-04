@@ -250,6 +250,18 @@ class MainWindow(QMainWindow):
         self.worker.task_progress.connect(self._on_task_progress)
         self.confirm_action_signal.connect(self._show_permission_dialog)
 
+        # Hydrate recent persisted conversation history so FRIDAY remembers prior sessions
+        try:
+            recent_history = self.core.memory.get_recent_conversation(limit=6)
+            if isinstance(recent_history, list) and recent_history:
+                for turn in recent_history:
+                    role = "USER" if turn.get("role") == "user" else "FRIDAY"
+                    content = (turn.get("content") or "").strip()
+                    if content:
+                        self.chat_widget.add_message(role, content)
+        except Exception:
+            pass
+
         # Initial conversation welcome
         user_name = self.core.settings.get("user_name", "Boss")
         self.chat_widget.add_message(

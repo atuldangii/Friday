@@ -81,7 +81,7 @@ class DeliberativeReasoningEngine:
         user_name = self.settings.get("user_name", "Boss")
 
         # ── 1. Fetch Conversational & Memory Context ──────────────────────────
-        recent_turns = self.memory.get_recent_conversation(limit=6)
+        recent_turns = self.memory.get_recent_conversation(limit=20)
         last_turn_user = self.memory.get_last_turn(role="user")
         last_turn_assistant = self.memory.get_last_turn(role="assistant")
 
@@ -129,6 +129,45 @@ class DeliberativeReasoningEngine:
             )
 
         # ── 4. Conversation Memory Queries ("Remembers the conversation") ──────
+        # 0. Topic-specific recall from earlier conversations
+        # e.g. "what did we talk about air quality?", "what did you tell me about tesla?",
+        #      "do you remember when I asked about qr code?", "what was the password you generated?"
+        topic_recall_match = re.search(
+            r"(?:what\s+did\s+(?:we|you|i)\s+(?:talk|talking|discuss|say|ask|tell\s+me)\s+(?:earlier\s+)?about|"
+            r"do\s+you\s+remember\s+(?:when\s+(?:we|i)\s+(?:talked|discussed|asked)|what\s+(?:i|we)\s+(?:said|asked|talked)|my\s+question)\s+about|"
+            r"what\s+was\s+(?:the|that)\s+(.+?)\s+(?:you|we)\s+(?:gave|told|generated|created|found|calculated|mentioned))\s*(.+)?",
+            cmd_lower,
+        )
+        if topic_recall_match:
+            g2 = (topic_recall_match.group(2) or "").strip(" ?.!")
+            g1 = (topic_recall_match.group(1) or "").strip(" ?.!")
+            topic = g2 or g1
+            non_topics = {"earlier", "before", "earlier today", "previously", "last time", "so far", "today", "yesterday"}
+            if topic and len(topic) >= 2 and topic not in non_topics:
+                matches = self.memory.search_conversation_history(topic, limit=5)
+                if matches:
+                    top = matches[0]
+                    pair = self.memory.get_turn_pair_around(top["id"])
+                    snippets = []
+                    for pt in pair:
+                        role_lbl = "You" if pt["role"] == "user" else "I"
+                        txt = pt["content"]
+                        if len(txt) > 220:
+                            txt = txt[:220].rstrip() + "..."
+                        snippets.append(f"{role_lbl}: \"{txt}\"")
+                    return DeliberationResult(
+                        thought=f"Memory Search: Located earlier conversation turns matching '{topic}'.",
+                        is_sensible=True,
+                        intent="conversation",
+                        response_text=f"Yes, {user_name}. Earlier regarding {topic} — " + " | ".join(snippets),
+                    )
+                return DeliberationResult(
+                    thought=f"Memory Search: No stored conversation found for '{topic}'.",
+                    is_sensible=True,
+                    intent="conversation",
+                    response_text=f"I checked our conversation history, {user_name}, and I don't have a record of us discussing '{topic}' yet.",
+                )
+
         # A. Repeat what FRIDAY just said
         if any(p in cmd_lower for p in [
             "repeat that", "what did you just say", "say that again", "what did you say",
@@ -157,7 +196,7 @@ class DeliberativeReasoningEngine:
             "what did i just say", "what did i say", "what was my last question",
             "what did i ask you", "what did i ask", "what did i tell you",
             "what was my last command", "repeat what i said", "do you remember what i said",
-            "what was my last statement"
+            "what was my last statement", "what did i ask earlier"
         ]):
             thought = "Memory Query: User asking to recall their previous input."
             if last_turn_user and last_turn_user.get("content"):
@@ -176,20 +215,29 @@ class DeliberativeReasoningEngine:
                     response_text=f"This is our first interaction in this session, {user_name}.",
                 )
 
-        # C. Summary of conversation
+        # C. Summary of earlier / recent conversation
         if any(p in cmd_lower for p in [
             "what were we talking about", "summarize our conversation", "what have we talked about",
-            "what did we talk about", "what did we discuss", "conversation history", "recap our conversation"
+            "what did we talk about", "what did we discuss", "conversation history", "recap our conversation",
+            "earlier conversation", "previous conversation", "remember our conversation",
+            "remember what we talked", "what have i asked", "refresh my memory"
         ]):
-            thought = "Memory Query: Synthesizing recent conversation history."
+            thought = "Memory Query: Synthesizing recent and earlier conversation history."
             if recent_turns and len(recent_turns) > 1:
-                topics = [f"{t['role'].capitalize()}: {t['content'][:60]}" for t in recent_turns[-4:]]
+                window = recent_turns[-8:]
+                topics = []
+                for t in window:
+                    role_lbl = "You" if t["role"] == "user" else "FRIDAY"
+                    c = t["content"].strip()
+                    if len(c) > 150:
+                        c = c[:150].rstrip() + "..."
+                    topics.append(f"{role_lbl}: {c}")
                 summary = " | ".join(topics)
                 return DeliberationResult(
                     thought=thought,
                     is_sensible=True,
                     intent="conversation",
-                    response_text=f"Here is what we've recently covered, {user_name}: {summary}.",
+                    response_text=f"Here is what we covered earlier, {user_name}: {summary}",
                 )
             else:
                 return DeliberationResult(
@@ -199,7 +247,7 @@ class DeliberativeReasoningEngine:
                     response_text=f"We just started talking, {user_name}. How can I help you right now?",
                 )
 
-        # D. Explicit Memory Store: "Remember that [X] is [Y]" / "Remember my [X] is [Y]"
+        # D. Explicit & Implicit Memory Store
         store_match = re.search(
             r"^(?:hey\s+friday\s*,\s*|friday\s*,\s*)?remember\s+(?:that\s+)?(?:my\s+)?(.+?)\s+(?:is|are|=|was|likes?|loves?)\s+(.+)$",
             cmd_lower,
@@ -217,7 +265,34 @@ class DeliberativeReasoningEngine:
                 memorize_data=(key, val),
             )
 
-        # E. Explicit Memory Recall: "Do you remember [X]?" / "What is my [X]?"
+        # Implicit personal facts in natural speech (only declarative statements, never questions)
+        if not cmd_lower.endswith("?") and not re.match(r"^(?:what|who|where|when|why|how|do\s+you)\b", cmd_lower):
+            implicit_patterns = [
+                (r"^(?:my\s+name\s+is|call\s+me)\s+([a-zA-Z][a-zA-Z\s]{1,30})$", "name"),
+                (r"^(?:i\s+live\s+in|i\s+am\s+from|i\'m\s+from)\s+([a-zA-Z][a-zA-Z\s,]{1,40})$", "home city"),
+                (r"^(?:i\s+am\s+working\s+on|i\'m\s+working\s+on)\s+(.{2,60})$", "current project"),
+                (r"^(?:i\s+work\s+as\s+(?:a|an)?\s*)(.{2,45})$", "occupation"),
+                (r"^my\s+(?:favorite|favourite)\s+([a-zA-Z\s]{2,30}?)\s+is\s+(.{1,60})$", None),
+            ]
+            for pat, fixed_key in implicit_patterns:
+                m_imp = re.match(pat, clean_text, flags=re.IGNORECASE)
+                if m_imp:
+                    if fixed_key is None:
+                        key = f"favorite {m_imp.group(1).strip().lower()}"
+                        val = m_imp.group(2).strip(" .!")
+                    else:
+                        key = fixed_key
+                        val = m_imp.group(1).strip(" .!")
+                    self.memory.store_fact(key, val)
+                    return DeliberationResult(
+                        thought=f"Implicit Memory Storage: Learned '{key}' = '{val}' from conversation.",
+                        is_sensible=True,
+                        intent="memory_store",
+                        response_text=f"Got it, {user_name}. I'll remember that your {key} is {val}.",
+                        memorize_data=(key, val),
+                    )
+
+        # E. Explicit Memory Recall: "Do you remember [X]?" / "What is my [X]?" / "Where do I live?"
         recall_match = re.search(
             r"^(?:do\s+you\s+remember\s+(?:what\s+is\s+my\s+|my\s+)?|what\s+is\s+my\s+|what\'s\s+my\s+|who\s+is\s+my\s+|tell\s+me\s+my\s+)(.+?)[\?\.]*$",
             cmd_lower,
@@ -226,17 +301,24 @@ class DeliberativeReasoningEngine:
             r"^(?:which|what)\s+(.+?)\s+do\s+i\s+(?:have|drive|like|own|use)[\?\.]*$",
             cmd_lower,
         )
-        matched_search_key = None
-        if recall_match:
+        personal_alias_key = None
+        if re.search(r"\b(?:where\s+do\s+i\s+live|where\s+am\s+i\s+from|what\s+is\s+my\s+home\s+city)\b", cmd_lower):
+            personal_alias_key = "home city"
+        elif re.search(r"\b(?:what\s+am\s+i\s+working\s+on|what\s+is\s+my\s+project)\b", cmd_lower):
+            personal_alias_key = "current project"
+        elif re.search(r"\b(?:what\s+do\s+i\s+do|what\s+is\s+my\s+job|what\s+is\s+my\s+occupation)\b", cmd_lower):
+            personal_alias_key = "occupation"
+
+        matched_search_key = personal_alias_key
+        if not matched_search_key and recall_match:
             matched_search_key = recall_match.group(1).strip()
-        elif which_match:
+        elif not matched_search_key and which_match:
             matched_search_key = which_match.group(1).strip()
 
         if matched_search_key:
             search_key = matched_search_key
             val = self.memory.recall_fact(search_key)
             if not val:
-                # Try finding related facts
                 related = self.memory.find_related_facts(search_key)
                 if related:
                     val = related[0]["value"]
@@ -250,7 +332,7 @@ class DeliberativeReasoningEngine:
                     intent="memory_recall",
                     response_text=f"You told me that your {search_key} is {val}, {user_name}.",
                 )
-            elif "favorite" in search_key or "favourite" in search_key or "name" in search_key or "car" in search_key or "project" in search_key:
+            elif any(w in search_key for w in ("favorite", "favourite", "name", "car", "project", "home city", "occupation")):
                 thought = f"Memory Recall: No stored record found for '{search_key}'."
                 return DeliberationResult(
                     thought=thought,
@@ -460,12 +542,18 @@ class DeliberativeReasoningEngine:
             return None
 
         provider = self.settings.get("ai.provider", "gemini")
-        history_context = "\n".join([f"{t['role'].capitalize()}: {t['content']}" for t in history[-4:]])
+        history_context = "\n".join([f"{t['role'].capitalize()}: {t['content']}" for t in history[-10:]])
+        stored_facts = self.memory.list_all_memories()[:8]
+        facts_context = ""
+        if stored_facts:
+            facts_str = "; ".join([f"{f['key']}: {f['value']}" for f in stored_facts])
+            facts_context = f"\n\nStored user memory facts:\n{facts_str}"
 
         system_instruction = (
             f"You are FRIDAY (Female Replacement Intelligent Digital Assistant Youth), inspired by Tony Stark's MCU AI assistant. "
             f"You address the user as '{user_name}'. You speak with a mature, calm, authoritative, loyal, and intelligent persona. "
             f"You communicate naturally just like a human being: conversational, articulate, accurate, engaging, and witty. "
+            f"Use the conversation history and stored user memory facts when relevant. "
             f"Do not mention that you are a language model. Output a JSON object with two fields:\n"
             f'{{"thought": "Your internal reasoning about what the user wants and how to answer sensibly", "response_text": "Your spoken conversational response"}}\n'
             f"Keep responses natural, helpful, and concise for spoken voice delivery (1-3 sentences unless more detail is requested)."
@@ -482,7 +570,7 @@ class DeliberativeReasoningEngine:
             if live_snippet:
                 live_context = f"\n\nReal-time background knowledge:\n{live_snippet}"
 
-        full_prompt = f"Recent conversation:\n{history_context}{live_context}\n\nUser: {prompt}"
+        full_prompt = f"Recent conversation:\n{history_context}{facts_context}{live_context}\n\nUser: {prompt}"
 
         try:
             if provider == "gemini":
