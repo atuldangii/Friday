@@ -257,9 +257,10 @@ class DeliberativeReasoningEngine:
             re.match(
                 r"^(?:what\s+(?:is|are|was|were)|who\s+(?:is|was|are|were)|"
                 r"why\s+(?:is|are|do|does|did|was|were)|"
-                r"when\s+(?:is|was|did|were)|where\s+(?:is|are|was)|"
+                r"when\s+(?:is|was|did|were)|where\s+(?:is|are|was|am)|"
                 r"how\s+(?:does|do|did|is|are|to|can\s+i|many|much|far|tall|old|long)|"
-                r"explain|define|tell\s+me\s+about)\b",
+                r"explain|define|tell\s+me\s+(?:the|a|an|how|why|what|who|when|where|if|whether|about)|"
+                r"give\s+me\s+(?:the|a|an|info)|check\s+(?:the\s+)?(?:weather|aqi|air\s+quality|temperature|time\s+in))\b",
                 cmd_lower,
             )
         )
@@ -368,7 +369,8 @@ class DeliberativeReasoningEngine:
 
         live_context = ""
         if re.search(
-            r"\b(?:weather|temperature|forecast|price|cost|rate|current|latest|today|now|time\s+in|"
+            r"\b(?:weather|temperature|forecast|air\s+quality|aqi|pollution|my\s+.*location|where\s+am\s+i|"
+            r"price|cost|rate|current|latest|today|now|time\s+in|"
             r"exchange\s+rate|convert\s+\d|score|winner|news|2025|2026)\b",
             prompt.lower(),
         ):
@@ -476,7 +478,7 @@ class DeliberativeReasoningEngine:
 
         is_knowledge_q = bool(
             re.match(
-                r"^(?:what|who|why|when|where|how|explain|define|tell\s+me\s+about|convert|calculate)\b",
+                r"^(?:what|who|why|when|where|how|explain|define|tell\s+me|give\s+me|check|convert|calculate)\b",
                 p_lower,
             )
         )

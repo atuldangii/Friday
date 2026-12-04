@@ -131,22 +131,31 @@ def test_live_dictionary_lookup(ke):
 
 
 def test_live_wikipedia_and_citation_cleaning(ke):
-    wiki_resp = MagicMock(status_code=200)
-    wiki_resp.json.return_value = {
-        "query": {
-            "pages": {
-                "123": {
-                    "index": 1,
-                    "extract": "Jupiter (/ˈdʒuːpɪtər/ listen) is the fifth planet from the Sun [1]. It is a gas giant with a mass more than two and a half times that of all the other planets combined [2].",
+    def fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "wikipedia.org" in url:
+            params = kwargs.get("params") or {}
+            if params.get("list") == "search":
+                resp.json.return_value = {"query": {"search": []}}
+            else:
+                resp.json.return_value = {
+                    "query": {
+                        "pages": {
+                            "123": {
+                                "index": 1,
+                                "title": "Jupiter",
+                                "extract": "Jupiter (/ˈdʒuːpɪtər/ listen) is the fifth planet from the Sun [1]. It is a gas giant with a mass more than two and a half times that of all the other planets combined [2].",
+                            }
+                        }
+                    }
                 }
-            }
-        }
-    }
-    ddg_empty = MagicMock(status_code=200)
-    ddg_empty.json.return_value = {}
+        else:
+            resp.json.return_value = {}
+        return resp
+
     html_empty = MagicMock(status_code=200, text="")
 
-    with patch("core.knowledge_engine.requests.get", side_effect=[ddg_empty, wiki_resp]), \
+    with patch("core.knowledge_engine.requests.get", side_effect=fake_get), \
          patch("core.knowledge_engine.requests.post", return_value=html_empty):
         ans = ke.answer("how big is Jupiter")
         assert ans is not None
@@ -156,21 +165,130 @@ def test_live_wikipedia_and_citation_cleaning(ke):
 
 
 def test_live_ddg_web_snippets_for_specific_price_query(ke):
-    ddg_empty = MagicMock(status_code=200)
-    ddg_empty.json.return_value = {}
-    wiki_empty = MagicMock(status_code=200)
-    wiki_empty.json.return_value = {"query": {"pages": {}}}
+    def fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"query": {"pages": {}, "search": []}}
+        return resp
+
     html_resp = MagicMock(
         status_code=200,
         text='<a class="result__snippet">The Maruti Suzuki Fronx price in India starts at Rs. 7.52 Lakh and goes up to Rs. 13.04 Lakh ex-showroom.</a>',
     )
 
-    with patch("core.knowledge_engine.requests.get", side_effect=[ddg_empty, wiki_empty]), \
+    with patch("core.knowledge_engine.requests.get", side_effect=fake_get), \
          patch("core.knowledge_engine.requests.post", return_value=html_resp):
         ans = ke.answer("what is the on road price of suzuki fronx")
         assert ans is not None
         assert ans.source == "web_knowledge"
         assert "7.52" in ans.text
+
+
+def test_air_quality_index_current_location_and_typo(ke):
+    """'tell me the air quality index of my corrent location' resolves IP location + live AQI."""
+    def fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "ipwho.is" in url:
+            resp.json.return_value = {
+                "success": True,
+                "city": "Gurugram",
+                "region": "Haryana",
+                "country": "India",
+                "latitude": 28.4595,
+                "longitude": 77.0266,
+            }
+        elif "air-quality-api.open-meteo.com" in url:
+            resp.json.return_value = {
+                "current": {
+                    "us_aqi": 168,
+                    "european_aqi": 92,
+                    "pm2_5": 84.2,
+                    "pm10": 142.5,
+                }
+            }
+        else:
+            resp.status_code = 404
+        return resp
+
+    with patch("core.knowledge_engine.requests.get", side_effect=fake_get):
+        ans = ke.answer("tell me the air quality index of my corrent location")
+        assert ans is not None
+        assert ans.source == "air_quality"
+        assert "Gurugram" in ans.text
+        assert "168" in ans.text
+        assert "Unhealthy" in ans.text
+        assert "PM2.5" in ans.text
+
+
+def test_weather_current_location(ke):
+    def fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "ipwho.is" in url:
+            resp.json.return_value = {
+                "success": True,
+                "city": "Mumbai",
+                "region": "Maharashtra",
+                "country": "India",
+                "latitude": 19.076,
+                "longitude": 72.8777,
+            }
+        elif "api.open-meteo.com" in url:
+            resp.json.return_value = {
+                "current": {
+                    "temperature_2m": 31.2,
+                    "apparent_temperature": 34.0,
+                    "relative_humidity_2m": 68,
+                    "weather_code": 2,
+                    "wind_speed_10m": 14.0,
+                }
+            }
+        return resp
+
+    with patch("core.knowledge_engine.requests.get", side_effect=fake_get):
+        ans = ke.answer("what is the weather in my current location")
+        assert ans is not None
+        assert ans.source == "weather"
+        assert "Mumbai" in ans.text
+        assert "31.2°C" in ans.text
+
+
+def test_irrelevant_web_and_wiki_results_are_rejected(ke):
+    """Off-topic snippets must be rejected instead of answering about something unrelated."""
+    def fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "wikipedia.org" in url:
+            resp.json.return_value = {
+                "query": {
+                    "pages": {
+                        "999": {
+                            "index": 1,
+                            "title": "Banana",
+                            "extract": "A banana is an elongated, edible fruit produced by several kinds of large herbaceous flowering plants.",
+                        }
+                    },
+                    "search": [],
+                }
+            }
+        else:
+            resp.json.return_value = {}
+        return resp
+
+    html_irrelevant = MagicMock(
+        status_code=200,
+        text='<a class="result__snippet">Please enable cookies and JavaScript to view this privacy policy.</a>',
+    )
+
+    with patch("core.knowledge_engine.requests.get", side_effect=fake_get), \
+         patch("core.knowledge_engine.requests.post", return_value=html_irrelevant):
+        ans = ke.answer("what is quantum chromodynamics coupling constant")
+        assert ans is None
+
+
+def test_clean_speech_text_units():
+    from voice.text_to_speech import clean_speech_text
+
+    spoken = clean_speech_text("AQI is 168 with PM2.5 at 84.2 µg/m³ and temperature 26°C.")
+    assert "micrograms per cubic meter" in spoken
+    assert "degrees Celsius" in spoken
 
 
 def test_followup_pronoun_resolution(ke):

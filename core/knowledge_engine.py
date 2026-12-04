@@ -1,6 +1,6 @@
 """
 Real-World Knowledge & Reasoning Engine for FRIDAY AI.
-Provides comprehensive, self-contained real-world knowledge without ever opening a web browser.
+Provides comprehensive, accurate, self-contained real-world knowledge without ever opening a web browser.
 
 Capabilities:
 1. Offline Deterministic Intelligence (0ms, no internet required):
@@ -9,11 +9,13 @@ Capabilities:
    - World time / timezone lookups for major cities & countries
    - Expanded built-in offline encyclopedia
 2. Live Silent Background Knowledge (zero browser windows):
-   - Live Weather & Forecasts (Open-Meteo API)
+   - Silent Current Location Detection (IP geolocation with TTL cache)
+   - Live Air Quality Index (AQI, PM2.5, PM10, Ozone via Open-Meteo Air Quality API)
+   - Live Weather & Forecasts (Open-Meteo Weather API, supports named city or current location)
    - Dictionary Definitions (DictionaryAPI)
    - Live Currency Exchange Rates (Open Exchange Rates API)
-   - Wikipedia Search & Intro Extracts (MediaWiki API)
-   - DuckDuckGo Instant Answer API + Silent Web Snippet Synthesis
+   - General Real-World Q&A (DuckDuckGo Instant Answer + Wikipedia Intro & Search Snippets +
+     DuckDuckGo Web Snippets with strict query-relevance scoring & sentence selection)
 3. Multi-Turn Follow-up Resolution & TTL Response Caching
 """
 
@@ -114,7 +116,6 @@ def _format_number(val: float) -> str:
 
 # ── Unit Conversion Tables ───────────────────────────────────────────────────
 
-# Each entry maps alias -> (category, factor_to_base)
 _UNIT_MAP: Dict[str, Tuple[str, float]] = {
     # Length (base: meter)
     "mm": ("length", 0.001),
@@ -409,6 +410,34 @@ _OFFLINE_ENCYCLOPEDIA: Dict[str, str] = {
     "great wall of china": "The Great Wall of China is a historic series of fortifications stretching over 21,000 kilometers across northern China, built across multiple dynasties to protect imperial borders.",
 }
 
+_STOP_WORDS = {
+    "what", "who", "whom", "whose", "which", "when", "where", "why", "how",
+    "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "from", "by", "with",
+    "about", "into", "through", "tell", "me", "please", "can", "could", "would",
+    "you", "know", "give", "info", "information", "explain", "describe", "current",
+    "today", "now", "and", "or", "it", "its", "my", "your", "this", "that",
+}
+
+_SELF_LOCATION_RE = re.compile(
+    r"\b(?:my\s+)?(?:c[ou]r+ent\s+)?location\b|\bmy\s+(?:city|area|town|place)\b|\bhere\b|\bnear\s+me\b|\boutside\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_aqi(us_aqi: float) -> str:
+    if us_aqi <= 50:
+        return "Good"
+    if us_aqi <= 100:
+        return "Moderate"
+    if us_aqi <= 150:
+        return "Unhealthy for Sensitive Groups"
+    if us_aqi <= 200:
+        return "Unhealthy"
+    if us_aqi <= 300:
+        return "Very Unhealthy"
+    return "Hazardous"
+
 
 class RealWorldKnowledgeEngine:
     """
@@ -418,6 +447,7 @@ class RealWorldKnowledgeEngine:
 
     def __init__(self, cache_ttl_seconds: int = 900):
         self._cache: Dict[str, Tuple[float, KnowledgeAnswer]] = {}
+        self._location_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._cache_ttl = cache_ttl_seconds
         self._lock = threading.RLock()
         self._headers = {
@@ -465,13 +495,47 @@ class RealWorldKnowledgeEngine:
         if cached:
             return cached
 
-        # 3. Live Domain-Specific APIs (Weather, Dictionary, Currency)
-        if allow_network:
-            weather_ans = self._try_weather(q_lower)
-            if weather_ans:
-                self._set_cached(cache_key, weather_ans)
-                return weather_ans
+        # 3. Domain-Specific Live APIs (strict domain boundaries—never fall back to random Wiki articles!)
+        if self._is_aqi_query(q_lower):
+            if allow_network:
+                aqi_ans = self._try_air_quality(q_lower)
+                if aqi_ans:
+                    self._set_cached(cache_key, aqi_ans)
+                    return aqi_ans
+            return KnowledgeAnswer(
+                text="I couldn't fetch live air quality readings right now. Please check your internet connection and try again.",
+                source="air_quality",
+                subject="air quality index",
+                thought="Air Quality Retrieval: Live AQI endpoint or location lookup unavailable.",
+            )
 
+        if self._is_weather_query(q_lower):
+            if allow_network:
+                weather_ans = self._try_weather(q_lower)
+                if weather_ans:
+                    self._set_cached(cache_key, weather_ans)
+                    return weather_ans
+            return KnowledgeAnswer(
+                text="I couldn't retrieve live weather data right now. Please check your internet connection or specify a city name.",
+                source="weather",
+                subject="weather",
+                thought="Live Weather Retrieval: Weather API or location lookup unavailable.",
+            )
+
+        if self._is_self_location_query(q_lower):
+            if allow_network:
+                loc_ans = self._try_self_location()
+                if loc_ans:
+                    self._set_cached(cache_key, loc_ans)
+                    return loc_ans
+            return KnowledgeAnswer(
+                text="I couldn't detect your current location automatically because geolocation lookup is unavailable right now.",
+                source="location",
+                subject="current location",
+                thought="Geolocation Lookup: IP location services unreachable.",
+            )
+
+        if allow_network:
             currency_ans = self._try_currency(q_lower)
             if currency_ans:
                 self._set_cached(cache_key, currency_ans)
@@ -488,7 +552,7 @@ class RealWorldKnowledgeEngine:
         if offline_ans:
             return offline_ans
 
-        # 5. Live General Real-World Knowledge (Wikipedia + DDG Instant Answer + DDG Web Snippets)
+        # 5. Live General Real-World Knowledge (Wikipedia + DDG Instant + Web Snippets with strict relevance)
         if allow_network:
             live_ans = self._fetch_live_general_knowledge(
                 resolved_query=resolved_query,
@@ -502,9 +566,7 @@ class RealWorldKnowledgeEngine:
         return None
 
     def get_live_context_snippet(self, query: str) -> Optional[str]:
-        """
-        Lightweight helper used to ground Cloud AI (Gemini / OpenAI) with live real-world facts.
-        """
+        """Lightweight helper used to ground Cloud AI (Gemini / OpenAI) with live real-world facts."""
         ans = self.answer(query, allow_network=True)
         return ans.text if ans else None
 
@@ -560,7 +622,6 @@ class RealWorldKnowledgeEngine:
         if not is_followup or not history:
             return query, ""
 
-        # Extract the most recent user topic from history
         subject = ""
         for turn in reversed(history):
             if turn.get("role") == "user":
@@ -568,7 +629,6 @@ class RealWorldKnowledgeEngine:
                 if not candidate:
                     continue
                 cand_lower = candidate.lower()
-                # Skip meta/greeting turns
                 if any(
                     cand_lower.startswith(x)
                     for x in ("hey ", "hi ", "hello ", "repeat", "what did i")
@@ -584,7 +644,6 @@ class RealWorldKnowledgeEngine:
         if any(t in q_lower for t in ("tell me more", "more about", "more details", "elaborate")):
             return f"tell me about {subject}", subject
 
-        # Replace standalone pronoun with subject for cleaner search
         rewritten = re.sub(
             r"\b(?:he|she|him|her|it|that)\b",
             subject,
@@ -597,15 +656,25 @@ class RealWorldKnowledgeEngine:
     # ── Query Normalization ──────────────────────────────────────────────────
 
     @staticmethod
-    def _extract_topic_query(query: str) -> str:
-        """Extracts core subject/noun phrase from a natural language question."""
+    def _strip_conversational_wrappers(query: str) -> str:
+        """Removes polite/assistant wrapper phrases while preserving the actual question."""
         q = query.strip().rstrip("?!. ")
-        # Strip leading conversational wrappers iteratively
-        prefixes = [
+        wrappers = [
             r"^(?:hey\s+friday|friday|ok\s+friday)[,\s]+",
             r"^(?:can\s+you\s+please|could\s+you\s+please|can\s+you|could\s+you|would\s+you|please)\s+",
-            r"^(?:tell\s+me\s+about|tell\s+me|do\s+you\s+know\s+about|do\s+you\s+know|i\s+want\s+to\s+know\s+about|i\s+want\s+to\s+know)\s+",
-            r"^(?:explain|describe|summarize|give\s+me\s+info\s+on|information\s+about|info\s+on|info\s+about)\s+",
+            r"^(?:tell\s+me|give\s+me|check|do\s+you\s+know|i\s+want\s+to\s+know)\s+",
+        ]
+        for pat in wrappers:
+            q = re.sub(pat, "", q, flags=re.IGNORECASE).strip()
+        return q.strip("?!. ")
+
+    @classmethod
+    def _extract_topic_query(cls, query: str) -> str:
+        """Extracts core subject/noun phrase from a natural language question."""
+        q = cls._strip_conversational_wrappers(query)
+        prefixes = [
+            r"^(?:about|info\s+on|information\s+about|details\s+about|details\s+on)\s+",
+            r"^(?:explain|describe|summarize)\s+",
             r"^(?:who\s+is|who\s+was|who\s+are|who\s+were|what\s+is|what\s+are|what\s+was|what\s+were|what\'s|who\'s)\s+",
             r"^(?:the|a|an)\s+",
         ]
@@ -613,10 +682,152 @@ class RealWorldKnowledgeEngine:
             q = re.sub(pat, "", q, flags=re.IGNORECASE).strip()
         return q.strip("?!. ")
 
+    @staticmethod
+    def _content_keywords(text: str) -> List[str]:
+        tokens = re.findall(r"[a-z0-9]+", text.lower())
+        return [t for t in tokens if len(t) >= 2 and t not in _STOP_WORDS]
+
+    # ── Silent Location Resolver ─────────────────────────────────────────────
+
+    def _get_current_location(self) -> Optional[Dict[str, Any]]:
+        """
+        Silently resolves the user's approximate city and coordinates via IP geolocation.
+        Results are cached for 15 minutes.
+        """
+        with self._lock:
+            if self._location_cache is not None:
+                ts, loc = self._location_cache
+                if time.time() - ts < self._cache_ttl:
+                    return loc
+
+        # Provider 1: ipwho.is (HTTPS, no key)
+        try:
+            r = requests.get("https://ipwho.is/", headers=self._headers, timeout=3.0)
+            if r.status_code == 200:
+                d = r.json()
+                if d.get("success") and d.get("latitude") is not None and d.get("longitude") is not None:
+                    loc = {
+                        "city": d.get("city") or d.get("region") or "",
+                        "region": d.get("region") or "",
+                        "country": d.get("country") or "",
+                        "latitude": float(d["latitude"]),
+                        "longitude": float(d["longitude"]),
+                    }
+                    with self._lock:
+                        self._location_cache = (time.time(), loc)
+                    return loc
+        except Exception:
+            pass
+
+        # Provider 2: ipapi.co (HTTPS, no key)
+        try:
+            r = requests.get("https://ipapi.co/json/", headers=self._headers, timeout=3.0)
+            if r.status_code == 200:
+                d = r.json()
+                if d.get("latitude") is not None and d.get("longitude") is not None:
+                    loc = {
+                        "city": d.get("city") or d.get("region") or "",
+                        "region": d.get("region") or "",
+                        "country": d.get("country_name") or "",
+                        "latitude": float(d["latitude"]),
+                        "longitude": float(d["longitude"]),
+                    }
+                    with self._lock:
+                        self._location_cache = (time.time(), loc)
+                    return loc
+        except Exception:
+            pass
+
+        # Provider 3: ip-api.com (no key)
+        try:
+            r = requests.get("http://ip-api.com/json/", headers=self._headers, timeout=3.0)
+            if r.status_code == 200:
+                d = r.json()
+                if d.get("status") == "success" and d.get("lat") is not None and d.get("lon") is not None:
+                    loc = {
+                        "city": d.get("city") or d.get("regionName") or "",
+                        "region": d.get("regionName") or "",
+                        "country": d.get("country") or "",
+                        "latitude": float(d["lat"]),
+                        "longitude": float(d["lon"]),
+                    }
+                    with self._lock:
+                        self._location_cache = (time.time(), loc)
+                    return loc
+        except Exception:
+            pass
+
+        return None
+
+    def _geocode_city(self, city: str) -> Optional[Dict[str, Any]]:
+        try:
+            resp = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1, "language": "en", "format": "json"},
+                timeout=3.5,
+            )
+            if resp.status_code == 200:
+                results = resp.json().get("results") or []
+                if results:
+                    loc = results[0]
+                    return {
+                        "city": loc.get("name", city.title()),
+                        "region": loc.get("admin1", ""),
+                        "country": loc.get("country", ""),
+                        "latitude": float(loc["latitude"]),
+                        "longitude": float(loc["longitude"]),
+                    }
+        except Exception:
+            pass
+        return None
+
+    def _resolve_place_for_env_query(self, raw_place: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Resolves either a named city or 'my current location' / omitted place."""
+        place = (raw_place or "").strip("?.! ")
+        if not place or _SELF_LOCATION_RE.search(place):
+            return self._get_current_location()
+        return self._geocode_city(place)
+
+    @staticmethod
+    def _format_place_label(loc: Dict[str, Any]) -> str:
+        parts = [p for p in (loc.get("city"), loc.get("country")) if p]
+        return ", ".join(parts) if parts else "your current location"
+
+    @staticmethod
+    def _is_self_location_query(q_lower: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:where\s+am\s+i|what(?:\s+is|\'s)?\s+my\s+(?:c[ou]r+ent\s+)?location|"
+                r"tell\s+me\s+my\s+(?:c[ou]r+ent\s+)?location|which\s+city\s+am\s+i\s+in|"
+                r"what\s+city\s+am\s+i\s+in)\b",
+                q_lower,
+            )
+        )
+
+    def _try_self_location(self) -> Optional[KnowledgeAnswer]:
+        loc = self._get_current_location()
+        if not loc:
+            return None
+        city = loc.get("city", "")
+        region = loc.get("region", "")
+        country = loc.get("country", "")
+        parts = [p for p in (city, region, country) if p and p != city or p == city]
+        # Deduplicate while preserving order
+        seen = []
+        for p in (city, region, country):
+            if p and p not in seen:
+                seen.append(p)
+        label = ", ".join(seen)
+        return KnowledgeAnswer(
+            text=f"Based on your network location, you appear to be in {label}.",
+            source="location",
+            subject=city or label,
+            thought=f"Geolocation Lookup: Resolved approximate location as {label}.",
+        )
+
     # ── 1. Offline Math ──────────────────────────────────────────────────────
 
     def _try_math(self, q_lower: str) -> Optional[KnowledgeAnswer]:
-        # Percentage: "what is 15% of 240" or "15 percent of 240"
         pct_match = re.search(
             r"(?:what\s+is\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)",
             q_lower,
@@ -632,7 +843,6 @@ class RealWorldKnowledgeEngine:
                 thought="Offline Computation: Evaluated percentage expression directly.",
             )
 
-        # Square root / cube root
         sqrt_match = re.search(
             r"(?:what\s+is\s+(?:the\s+)?)?(?:square\s+root|sqrt)\s+(?:of\s+)?(\d+(?:\.\d+)?)",
             q_lower,
@@ -664,7 +874,6 @@ class RealWorldKnowledgeEngine:
                 thought="Offline Computation: Evaluated cube root.",
             )
 
-        # Powers: "2 to the power of 10", "5 squared", "3 cubed"
         pow_match = re.search(
             r"(?:what\s+is\s+)?(\d+(?:\.\d+)?)\s+(?:to\s+the\s+power\s+of|raised\s+to)\s+(\d+(?:\.\d+)?)",
             q_lower,
@@ -688,14 +897,12 @@ class RealWorldKnowledgeEngine:
                 thought="Offline Computation: Evaluated square/cube.",
             )
 
-        # General arithmetic: "what is 25 plus 17", "144 divided by 12", "45 * 18"
         cleaned = re.sub(
             r"^(?:what\s+is|what\'s|calculate|compute|solve|evaluate)\s+", "", q_lower
         ).strip("? ")
         cleaned = cleaned.replace("multiplied by", "*").replace("times", "*")
         cleaned = cleaned.replace("divided by", "/").replace("plus", "+").replace("minus", "-")
         cleaned = cleaned.replace("^", "**")
-        # Only treat 'x' as multiply if between numbers
         cleaned = re.sub(r"(\d)\s*x\s*(\d)", r"\1 * \2", cleaned)
 
         if re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", cleaned) and any(
@@ -754,7 +961,6 @@ class RealWorldKnowledgeEngine:
         if src_cat == "temp":
             s = src_u[0]
             d = dst_u[0]
-            # Convert to Celsius first
             if s == "c":
                 c_val = val
             elif s == "f":
@@ -792,48 +998,35 @@ class RealWorldKnowledgeEngine:
         if not place:
             return None
 
-        # Check online via Open-Meteo geocoding + timezone offset for DST accuracy
         if allow_network:
             try:
-                geo = requests.get(
-                    "https://geocoding-api.open-meteo.com/v1/search",
-                    params={"name": place, "count": 1, "language": "en", "format": "json"},
-                    timeout=3.0,
-                )
-                if geo.status_code == 200:
-                    results = geo.json().get("results") or []
-                    if results:
-                        loc = results[0]
-                        lat, lon = loc["latitude"], loc["longitude"]
-                        fc = requests.get(
-                            "https://api.open-meteo.com/v1/forecast",
-                            params={
-                                "latitude": lat,
-                                "longitude": lon,
-                                "current": "temperature_2m",
-                                "timezone": "auto",
-                            },
-                            timeout=3.0,
-                        )
-                        if fc.status_code == 200:
-                            fc_data = fc.json()
-                            offset_sec = fc_data.get("utc_offset_seconds")
-                            if offset_sec is not None:
-                                tz = timezone(timedelta(seconds=int(offset_sec)))
-                                local_dt = datetime.now(tz)
-                                loc_name = loc.get("name", place.title())
-                                country = loc.get("country", "")
-                                label = f"{loc_name}, {country}".strip(", ")
-                                return KnowledgeAnswer(
-                                    text=f"It is currently {local_dt.strftime('%I:%M %p')} on {local_dt.strftime('%A')} in {label}.",
-                                    source="world_time",
-                                    subject=loc_name,
-                                    thought=f"World Time Lookup: Resolved timezone offset for {label}.",
-                                )
+                loc = self._geocode_city(place)
+                if loc:
+                    fc = requests.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={
+                            "latitude": loc["latitude"],
+                            "longitude": loc["longitude"],
+                            "current": "temperature_2m",
+                            "timezone": "auto",
+                        },
+                        timeout=3.0,
+                    )
+                    if fc.status_code == 200:
+                        offset_sec = fc.json().get("utc_offset_seconds")
+                        if offset_sec is not None:
+                            tz = timezone(timedelta(seconds=int(offset_sec)))
+                            local_dt = datetime.now(tz)
+                            label = self._format_place_label(loc)
+                            return KnowledgeAnswer(
+                                text=f"It is currently {local_dt.strftime('%I:%M %p')} on {local_dt.strftime('%A')} in {label}.",
+                                source="world_time",
+                                subject=loc.get("city", place),
+                                thought=f"World Time Lookup: Resolved timezone offset for {label}.",
+                            )
             except Exception:
                 pass
 
-        # Offline fallback table
         if place in _CITY_UTC_OFFSETS:
             label, offset_hrs = _CITY_UTC_OFFSETS[place]
             tz = timezone(timedelta(hours=offset_hrs))
@@ -847,43 +1040,120 @@ class RealWorldKnowledgeEngine:
 
         return None
 
-    # ── 4. Live Weather (Open-Meteo, no API key) ─────────────────────────────
+    # ── 4. Live Air Quality Index (Open-Meteo Air Quality API) ───────────────
+
+    @staticmethod
+    def _is_aqi_query(q_lower: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:air\s+quality(?:\s+index)?|aqi|pollution\s+level|pm2\.?5|pm10)\b",
+                q_lower,
+            )
+        )
+
+    def _try_air_quality(self, q_lower: str) -> Optional[KnowledgeAnswer]:
+        # Ignore purely conceptual questions like "what does AQI stand for" or "define AQI"
+        if re.search(r"\b(?:stand\s+for|mean|meaning|definition|define)\b", q_lower):
+            return None
+
+        place_match = re.search(
+            r"(?:air\s+quality(?:\s+index)?|aqi|pollution(?:\s+level)?|pm2\.?5|pm10)\s+(?:in|at|for|of)\s+([a-z\s\.,\-]+)",
+            q_lower,
+        )
+        raw_place = place_match.group(1) if place_match else None
+        loc = self._resolve_place_for_env_query(raw_place)
+        if not loc:
+            return None
+
+        place_label = self._format_place_label(loc)
+        try:
+            resp = requests.get(
+                "https://air-quality-api.open-meteo.com/v1/air-quality",
+                params={
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
+                    "current": "us_aqi,european_aqi,pm2_5,pm10,ozone",
+                    "timezone": "auto",
+                },
+                timeout=3.5,
+            )
+            if resp.status_code != 200:
+                return None
+
+            cur = resp.json().get("current") or {}
+            us_aqi = cur.get("us_aqi")
+            eu_aqi = cur.get("european_aqi")
+            pm25 = cur.get("pm2_5")
+            pm10 = cur.get("pm10")
+
+            aqi_val = us_aqi if us_aqi is not None else eu_aqi
+            if aqi_val is None:
+                return None
+
+            category = _classify_aqi(float(aqi_val))
+            scale_name = "US AQI" if us_aqi is not None else "European AQI"
+            msg = f"The current Air Quality Index in {place_label} is {int(round(float(aqi_val)))} ({category}, {scale_name})"
+
+            details: List[str] = []
+            if pm25 is not None:
+                details.append(f"PM2.5 at {pm25} µg/m³")
+            if pm10 is not None:
+                details.append(f"PM10 at {pm10} µg/m³")
+            if details:
+                msg += f", with {' and '.join(details)}"
+            msg += "."
+
+            return KnowledgeAnswer(
+                text=msg,
+                source="air_quality",
+                subject=loc.get("city", place_label),
+                thought=f"Live Air Quality Retrieval: Fetched real-time AQI for {place_label}.",
+            )
+        except Exception as e:
+            logger.debug(f"[KnowledgeEngine] AQI error: {e}")
+            return None
+
+    # ── 5. Live Weather (Open-Meteo, named city or current location) ─────────
+
+    @staticmethod
+    def _is_weather_query(q_lower: str) -> bool:
+        if re.search(
+            r"\b(?:weather|forecast|is\s+it\s+raining|how\s+(?:hot|cold|warm)\s+is\s+it)\b",
+            q_lower,
+        ):
+            return True
+        if re.search(
+            r"\btemperature\s+(?:in|at|here|outside|today|now)\b|\b(?:current|outside|today\'s)\s+temperature\b"
+            r"|\btemperature\s+(?:of\s+)?(?:my\s+)?c[ou]r+ent\s+location\b",
+            q_lower,
+        ):
+            return True
+        return False
 
     def _try_weather(self, q_lower: str) -> Optional[KnowledgeAnswer]:
         m = re.search(
             r"(?:weather|temperature|forecast|climate|how\s+(?:hot|cold|warm)\s+is\s+it|is\s+it\s+raining)\s+(?:in|at|for|of)\s+([a-z\s\.,\-]+)",
             q_lower,
         )
-        if not m:
+        raw_place = m.group(1) if m else None
+        # Also allow bare "what's the weather" / "weather today" / "is it raining outside"
+        if not raw_place and not re.search(
+            r"\b(?:my\s+location|current\s+location|here|today|now|outside)\b|^what(?:\s+is|\'s)?\s+(?:the\s+)?(?:weather|temperature|forecast)\b",
+            q_lower,
+        ):
             return None
 
-        city = m.group(1).strip("?.! ")
-        if not city or len(city) < 2:
+        loc = self._resolve_place_for_env_query(raw_place)
+        if not loc:
             return None
 
+        place_label = self._format_place_label(loc)
         try:
-            geo_resp = requests.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": city, "count": 1, "language": "en", "format": "json"},
-                timeout=3.5,
-            )
-            if geo_resp.status_code != 200:
-                return None
-            results = geo_resp.json().get("results") or []
-            if not results:
-                return None
-
-            loc = results[0]
-            lat, lon = loc["latitude"], loc["longitude"]
-            loc_name = loc.get("name", city.title())
-            country = loc.get("country", "")
-            place_label = f"{loc_name}, {country}".strip(", ")
-
             fc_resp = requests.get(
                 "https://api.open-meteo.com/v1/forecast",
                 params={
-                    "latitude": lat,
-                    "longitude": lon,
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
                     "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
                     "timezone": "auto",
                 },
@@ -915,14 +1185,14 @@ class RealWorldKnowledgeEngine:
             return KnowledgeAnswer(
                 text=summary,
                 source="weather",
-                subject=loc_name,
+                subject=loc.get("city", place_label),
                 thought=f"Live Weather Retrieval: Fetched real-time conditions for {place_label}.",
             )
         except Exception as e:
             logger.debug(f"[KnowledgeEngine] Weather error: {e}")
             return None
 
-    # ── 5. Live Currency Conversion ──────────────────────────────────────────
+    # ── 6. Live Currency Conversion ──────────────────────────────────────────
 
     def _try_currency(self, q_lower: str) -> Optional[KnowledgeAnswer]:
         m = re.search(
@@ -947,8 +1217,7 @@ class RealWorldKnowledgeEngine:
                 timeout=3.5,
             )
             if resp.status_code == 200:
-                data = resp.json()
-                rates = data.get("rates") or {}
+                rates = resp.json().get("rates") or {}
                 if dst_code in rates:
                     converted = amount * float(rates[dst_code])
                     return KnowledgeAnswer(
@@ -961,7 +1230,7 @@ class RealWorldKnowledgeEngine:
             logger.debug(f"[KnowledgeEngine] Currency error: {e}")
         return None
 
-    # ── 6. Live Dictionary ───────────────────────────────────────────────────
+    # ── 7. Live Dictionary ───────────────────────────────────────────────────
 
     def _try_dictionary(self, q_lower: str) -> Optional[KnowledgeAnswer]:
         m = re.search(
@@ -1001,15 +1270,13 @@ class RealWorldKnowledgeEngine:
             logger.debug(f"[KnowledgeEngine] Dictionary error: {e}")
         return None
 
-    # ── 7. Offline Encyclopedia ──────────────────────────────────────────────
+    # ── 8. Offline Encyclopedia ──────────────────────────────────────────────
 
     def _try_offline_encyclopedia(self, topic_q: str, q_lower: str) -> Optional[KnowledgeAnswer]:
         t_clean = topic_q.lower().strip("?.! ")
-        # Only use offline encyclopedia when the user is asking broadly about that topic
-        # (so specific questions like "how many moons does mars have" still fetch exact answers!)
         is_broad_overview = bool(
             re.match(
-                r"^(?:what\s+is|who\s+is|who\s+was|tell\s+me\s+about|explain|define|what\'s|who\'s)\s+",
+                r"^(?:what\s+is|who\s+is|who\s+was|tell\s+me\s+(?:about)?|explain|define|what\'s|who\'s)\s+",
                 q_lower,
             )
         )
@@ -1022,7 +1289,7 @@ class RealWorldKnowledgeEngine:
             )
         return None
 
-    # ── 8. Live General Real-World Knowledge (Parallel Multi-Source) ─────────
+    # ── 9. Live General Real-World Knowledge (Strict Relevance Scoring) ──────
 
     def _fetch_live_general_knowledge(
         self,
@@ -1031,14 +1298,12 @@ class RealWorldKnowledgeEngine:
         followup_subject: str = "",
     ) -> Optional[KnowledgeAnswer]:
         """
-        Queries Wikipedia, DuckDuckGo Instant Answer, and DuckDuckGo Web Snippets silently in parallel.
-        Never launches a browser.
+        Queries DuckDuckGo Instant Answer, Wikipedia Intro + Full-Text Snippets, and
+        DuckDuckGo Web Snippets in parallel, then validates strict relevance before answering.
         """
-        q_clean = resolved_query.strip("?.! ")
+        q_clean = self._strip_conversational_wrappers(resolved_query)
         q_lower = q_clean.lower()
 
-        # Heuristic: specific/current/how-to/why/price questions benefit strongly from web snippets;
-        # broad entity/concept questions benefit strongly from Wikipedia & DDG Instant Answer.
         is_specific_or_live = bool(
             re.search(
                 r"\b(?:price|cost|rate|current|latest|today|now|won|winner|score|ceo|president|prime minister|"
@@ -1052,59 +1317,106 @@ class RealWorldKnowledgeEngine:
         if followup_subject and followup_subject.lower() not in q_lower:
             search_phrase = f"{followup_subject} {q_clean}"
 
+        keywords = self._content_keywords(topic_query or search_phrase)
         wiki_query = topic_query if (topic_query and len(topic_query) >= 2 and not is_specific_or_live) else search_phrase
 
-        results: Dict[str, Optional[str]] = {
-            "ddg_instant": None,
-            "wikipedia": None,
-            "web_snippet": None,
-        }
+        candidates: List[Tuple[str, str, float]] = []
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = {
-                pool.submit(self._query_ddg_instant, search_phrase, topic_query): "ddg_instant",
-                pool.submit(self._query_wikipedia, wiki_query): "wikipedia",
-                pool.submit(self._query_ddg_web_snippets, search_phrase): "web_snippet",
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_ddg = pool.submit(self._query_ddg_instant, search_phrase, topic_query)
+            f_wiki_intro = pool.submit(self._query_wikipedia_intro, wiki_query, keywords)
+            f_wiki_snip = pool.submit(self._query_wikipedia_search_snippets, search_phrase, keywords)
+            f_web = pool.submit(self._query_ddg_web_snippets, search_phrase, keywords)
+
+            future_map = {
+                f_ddg: "duckduckgo_instant",
+                f_wiki_intro: "wikipedia",
+                f_wiki_snip: "wikipedia_snippet",
+                f_web: "web_knowledge",
             }
-            for fut in as_completed(futures, timeout=5.0):
-                key = futures[fut]
+            for fut in as_completed(future_map, timeout=5.5):
+                src = future_map[fut]
                 try:
-                    results[key] = fut.result()
+                    res = fut.result()
+                    if res:
+                        txt, score = res
+                        # Prioritize live web snippets for specific/live questions, and encyclopedia for broad ones
+                        if is_specific_or_live and src == "web_knowledge":
+                            score += 1.5
+                        elif not is_specific_or_live and src in ("duckduckgo_instant", "wikipedia"):
+                            score += 1.2
+                        candidates.append((src, txt, score))
                 except Exception:
-                    results[key] = None
+                    pass
 
-        ddg_inst = results["ddg_instant"]
-        wiki = results["wikipedia"]
-        snippet = results["web_snippet"]
+        if not candidates:
+            return None
 
-        if is_specific_or_live:
-            order = [
-                ("web_knowledge", snippet),
-                ("duckduckgo_instant", ddg_inst),
-                ("wikipedia", wiki),
-            ]
-        else:
-            order = [
-                ("duckduckgo_instant", ddg_inst),
-                ("wikipedia", wiki),
-                ("web_knowledge", snippet),
-            ]
+        # Pick highest-scoring relevant candidate
+        candidates.sort(key=lambda c: c[2], reverse=True)
+        best_src, best_raw, best_score = candidates[0]
+        if best_score <= 0.0:
+            return None
 
-        for src_name, raw_text in order:
-            if raw_text and len(raw_text.strip()) > 15:
-                polished = self._clean_answer_prose(raw_text)
-                if polished:
-                    return KnowledgeAnswer(
-                        text=polished,
-                        source=src_name,
-                        subject=topic_query or q_clean,
-                        thought=f"Real-World Knowledge Synthesis ({src_name}): Answered '{q_clean}' silently without opening a browser.",
-                    )
+        polished = self._clean_answer_prose(best_raw)
+        if not polished:
+            return None
 
-        return None
+        return KnowledgeAnswer(
+            text=polished,
+            source=best_src,
+            subject=topic_query or q_clean,
+            thought=f"Real-World Knowledge Synthesis ({best_src}): Verified relevant answer for '{q_clean}' without opening a browser.",
+        )
 
-    def _query_ddg_instant(self, full_query: str, topic_query: str) -> Optional[str]:
+    def _score_relevance(self, text: str, query_keywords: List[str], full_query_lower: str) -> float:
+        """Scores how accurately a candidate text actually answers the user's question."""
+        if not text or len(text.strip()) < 25:
+            return -1.0
+
+        t_lower = text.lower()
+        # Reject boilerplate / blocked pages
+        noise_markers = (
+            "enable javascript", "captcha", "verify you are human",
+            "cookie policy", "privacy policy", "subscribe to read",
+            "sign in to", "403 forbidden", "access denied",
+        )
+        if any(m in t_lower for m in noise_markers):
+            return -1.0
+
+        if not query_keywords:
+            return 1.0
+
+        hits = sum(1 for kw in query_keywords if re.search(rf"\b{re.escape(kw)}", t_lower))
+        coverage = hits / len(query_keywords)
+
+        # Require meaningful keyword match so off-topic results are rejected!
+        if len(query_keywords) >= 2 and hits == 0:
+            return -1.0
+        if len(query_keywords) >= 3 and coverage < 0.34:
+            return -1.0
+        if len(query_keywords) == 1 and hits == 0:
+            return -1.0
+
+        score = coverage * 4.0 + min(hits, 4) * 0.5
+
+        # Boost answers containing question-appropriate factual cues
+        if re.search(r"\b(?:price|cost|population|how\s+many|how\s+much|tallest|distance|when)\b", full_query_lower):
+            if re.search(r"\d", text):
+                score += 1.5
+        if re.search(r"\b(?:capital|located|where)\b", full_query_lower):
+            if re.search(r"\b(?:capital|located|city|country|in\s+[A-Z])\b", text):
+                score += 1.0
+        if re.search(r"\b(?:who\s+is|who\s+was)\b", full_query_lower):
+            if re.search(r"\b(?:is\s+a|was\s+a|is\s+an|was\s+an|serves\s+as|founder|ceo|president|prime\s+minister)\b", t_lower):
+                score += 1.0
+
+        return score
+
+    def _query_ddg_instant(self, full_query: str, topic_query: str) -> Optional[Tuple[str, float]]:
         """Queries DuckDuckGo Instant Answer JSON API."""
+        keywords = self._content_keywords(topic_query or full_query)
+        q_lower = full_query.lower()
         for candidate in dict.fromkeys([topic_query, full_query]):
             if not candidate or len(candidate) < 2:
                 continue
@@ -1126,21 +1438,25 @@ class RealWorldKnowledgeEngine:
                 for field in ("Answer", "AbstractText", "Definition"):
                     val = (data.get(field) or "").strip()
                     if val and len(val) > 20:
-                        return val
+                        score = self._score_relevance(val, keywords, q_lower)
+                        if score > 0:
+                            return val, score + 0.5
                 related = data.get("RelatedTopics") or []
                 for item in related:
                     if isinstance(item, dict) and item.get("Text"):
                         txt = item["Text"].strip()
-                        if len(txt) > 30:
-                            return txt
+                        score = self._score_relevance(txt, keywords, q_lower)
+                        if score > 0:
+                            return txt, score
             except Exception:
                 continue
         return None
 
-    def _query_wikipedia(self, query: str) -> Optional[str]:
-        """Searches Wikipedia and returns a concise intro extract in a single API request."""
+    def _query_wikipedia_intro(self, query: str, keywords: List[str]) -> Optional[Tuple[str, float]]:
+        """Searches Wikipedia and returns a verified relevant intro extract."""
         if not query or len(query.strip()) < 2:
             return None
+        q_lower = query.lower()
         try:
             resp = requests.get(
                 "https://en.wikipedia.org/w/api.php",
@@ -1148,7 +1464,7 @@ class RealWorldKnowledgeEngine:
                     "action": "query",
                     "generator": "search",
                     "gsrsearch": query,
-                    "gsrlimit": "2",
+                    "gsrlimit": "3",
                     "prop": "extracts",
                     "exintro": "1",
                     "explaintext": "1",
@@ -1164,56 +1480,89 @@ class RealWorldKnowledgeEngine:
             pages = (resp.json().get("query") or {}).get("pages") or {}
             if not pages:
                 return None
-            # Sort by Wikipedia search index
             sorted_pages = sorted(pages.values(), key=lambda p: p.get("index", 999))
             for page in sorted_pages:
+                title = (page.get("title") or "").strip()
                 extract = (page.get("extract") or "").strip()
-                if extract and len(extract) > 30:
-                    # Skip disambiguation stubs
-                    if "may refer to:" in extract.lower()[:120]:
-                        continue
-                    return extract
+                if not extract or len(extract) < 30:
+                    continue
+                if "may refer to:" in extract.lower()[:120]:
+                    continue
+                # Score combined title + extract so title matches are rewarded
+                score = self._score_relevance(f"{title}. {extract}", keywords, q_lower)
+                if score > 0:
+                    return extract, score
         except Exception:
             pass
         return None
 
-    def _query_ddg_web_snippets(self, query: str) -> Optional[str]:
+    def _query_wikipedia_search_snippets(self, query: str, keywords: List[str]) -> Optional[Tuple[str, float]]:
+        """Searches full Wikipedia article bodies (beyond intros) for specific factual answers."""
+        if not query or len(query.strip()) < 2:
+            return None
+        q_lower = query.lower()
+        try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": "3",
+                    "srprop": "snippet",
+                    "format": "json",
+                    "origin": "*",
+                },
+                headers={"User-Agent": "FridayAIAssistant/1.3 (Windows Desktop)"},
+                timeout=3.5,
+            )
+            if resp.status_code != 200:
+                return None
+            items = (resp.json().get("query") or {}).get("search") or []
+            best: Optional[Tuple[str, float]] = None
+            for item in items:
+                title = item.get("title", "")
+                snip = self._strip_html_noise(item.get("snippet", ""))
+                if len(snip) < 30:
+                    continue
+                score = self._score_relevance(f"{title}: {snip}", keywords, q_lower)
+                if score > 0 and (best is None or score > best[1]):
+                    best = (f"{title}: {snip}", score)
+            return best
+        except Exception:
+            return None
+
+    def _query_ddg_web_snippets(self, query: str, keywords: List[str]) -> Optional[Tuple[str, float]]:
         """
         Silently fetches top search result snippets from DuckDuckGo HTML/Lite endpoints.
-        Extracts clean prose without opening any web browser.
+        Validates relevance before returning. Never opens a browser.
         """
         if not query or len(query.strip()) < 2:
             return None
 
-        # Try DuckDuckGo HTML endpoint first, then Lite endpoint
         snippets = self._scrape_ddg_html(query)
         if not snippets:
             snippets = self._scrape_ddg_lite(query)
-
         if not snippets:
             return None
 
-        # Pick the richest, cleanest snippet (prefer informative sentences)
-        query_words = {
-            w for w in re.findall(r"[a-z0-9]+", query.lower())
-            if len(w) > 2 and w not in {"what", "who", "when", "where", "why", "how", "the", "is", "are", "was", "for", "and"}
-        }
-
+        q_lower = query.lower()
         best_score = -1.0
         best_snippet = ""
-        for idx, snip in enumerate(snippets[:5]):
+        for idx, snip in enumerate(snippets[:6]):
             clean = self._strip_html_noise(snip)
-            if len(clean) < 35:
+            score = self._score_relevance(clean, keywords, q_lower)
+            if score <= 0:
                 continue
-            s_lower = clean.lower()
-            overlap = sum(1 for w in query_words if w in s_lower)
-            # Small bonus for top rank and complete sentences
-            score = overlap * 2.0 + (5 - idx) * 0.4 + (1.0 if "." in clean else 0.0)
+            # Slight preference for higher search rank
+            score += max(0, (5 - idx) * 0.15)
             if score > best_score:
                 best_score = score
                 best_snippet = clean
 
-        return best_snippet or None
+        if best_score > 0 and best_snippet:
+            return best_snippet, best_score
+        return None
 
     def _scrape_ddg_html(self, query: str) -> List[str]:
         try:
@@ -1225,12 +1574,11 @@ class RealWorldKnowledgeEngine:
             )
             if resp.status_code != 200 or "result__snippet" not in resp.text:
                 return []
-            matches = re.findall(
+            return re.findall(
                 r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
                 resp.text,
                 flags=re.DOTALL | re.IGNORECASE,
             )
-            return matches
         except Exception:
             return []
 
@@ -1244,12 +1592,11 @@ class RealWorldKnowledgeEngine:
             )
             if resp.status_code != 200:
                 return []
-            matches = re.findall(
+            return re.findall(
                 r'<td[^>]*class="result-snippet"[^>]*>(.*?)</td>',
                 resp.text,
                 flags=re.DOTALL | re.IGNORECASE,
             )
-            return matches
         except Exception:
             return []
 
@@ -1267,13 +1614,9 @@ class RealWorldKnowledgeEngine:
         """Formats retrieved text into clean, natural, spoken-friendly prose."""
         text = html.unescape(raw)
         text = re.sub(r"<[^>]+>", " ", text)
-        # Remove Wikipedia citations like [1], [note 2], [citation needed]
         text = re.sub(r"\[[^\]]{1,25}\]", "", text)
-        # Remove pronunciation / audio parentheticals like (/ˈfɒt.../) or (listen)
         text = re.sub(r"\([^)]*(?:listen|ⓘ|ˈ|ˌ|ə|ː)[^)]*\)", "", text, flags=re.IGNORECASE)
-        # Remove URLs
         text = re.sub(r"https?://\S+", "", text)
-        # Remove common trailing web snippet clutter
         text = re.sub(r"\b(?:Read more|Learn more|See more|Click here)\b\.?.*$", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s+", " ", text).strip()
         text = re.sub(r"\s+([.,;:!?])", r"\1", text)
@@ -1281,7 +1624,6 @@ class RealWorldKnowledgeEngine:
         if not text:
             return ""
 
-        # Split into sentences cleanly (avoid splitting on common abbreviations)
         sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", text)
         chosen: List[str] = []
         total_len = 0
@@ -1299,7 +1641,6 @@ class RealWorldKnowledgeEngine:
             cut = out[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
             out = cut + "."
 
-        # Clean trailing ellipsis from web snippets if mid-sentence
         if out.endswith("..."):
             out = out[:-3].rstrip(" ,;:-") + "."
         elif out and out[-1] not in ".!?":

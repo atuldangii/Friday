@@ -24,6 +24,9 @@ def clean_speech_text(text: str) -> str:
     # Remove code blocks
     t = re.sub(r"```[\s\S]*?```", "", text)
     # Speak common units naturally before math operator replacement
+    t = re.sub(r"µg/m³|ug/m3", "micrograms per cubic meter", t, flags=re.IGNORECASE)
+    t = re.sub(r"°\s*C\b", " degrees Celsius", t)
+    t = re.sub(r"°\s*F\b", " degrees Fahrenheit", t)
     t = re.sub(r"\bkm/h\b", "kilometers per hour", t, flags=re.IGNORECASE)
     t = re.sub(r"\bm/s\b", "meters per second", t, flags=re.IGNORECASE)
     # Convert math operators to spoken words only in numeric/math contexts
