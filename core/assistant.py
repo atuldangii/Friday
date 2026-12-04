@@ -70,6 +70,8 @@ class FridayCore:
         self.cloud_ai = CloudAIClient()
         self.planner = TaskPlanner(self.execute_action)
         self.intelligence = DeliberativeReasoningEngine(self.memory)
+        self.reminders = self.intelligence.reminders
+        self.reminders.set_callback(self._on_reminder_fired)
 
         # Voice
         self.tts = TextToSpeechEngine()
@@ -125,6 +127,13 @@ class FridayCore:
     def _set_state(self, state_name: str):
         if self.on_state_change:
             self.on_state_change(state_name)
+
+    def _on_reminder_fired(self, message: str):
+        """Triggered asynchronously when a scheduled background reminder/timer completes."""
+        alert = f"⏰ Reminder: {message}"
+        if self.on_chat_message:
+            self.on_chat_message("FRIDAY", alert)
+        self.tts.speak(f"Reminder, {self.settings.get('user_name', 'Boss')}: {message}")
 
     def _on_wake_word_activated(self, pre_detected_command: Optional[str] = None):
         """Called by WakeWordDetector when 'Hey Friday' is heard."""

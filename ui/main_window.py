@@ -590,6 +590,8 @@ class MainWindow(QMainWindow):
         qc_lay.addWidget(qc_title)
 
         quick_commands = [
+            ("⚡", "#00E5FF", "Daily Briefing",     "give me a morning briefing"),
+            ("🌬", "#22C55E", "Local Air Quality",  "air quality index of my current location"),
             ("▶", "#FF0000", "Open YouTube",       "open YouTube"),
             ("◉", "#4285F4", "Open Chrome",        "open Chrome"),
             ("📝", "#FF7900", "Open Notepad",       "open Notepad"),
@@ -600,7 +602,7 @@ class MainWindow(QMainWindow):
         for icon, col, label, cmd in quick_commands:
             btn = QPushButton(f"  {icon}   {label}")
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFixedHeight(30)
+            btn.setFixedHeight(26)
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #17171C;
@@ -1088,8 +1090,12 @@ class MainWindow(QMainWindow):
             else:
                 self.overlay.user_query_lbl.setText(f'"{text}"')
         elif sender == "FRIDAY":
-            query_text = self.overlay.user_query_lbl.text().replace('"', '')
-            self.overlay.update_interaction(user_text=query_text, response_text=text)
+            if text.startswith("⏰ Reminder:") and (not self.isVisible() or self.isMinimized() or not self.isActiveWindow()):
+                self.overlay.show_overlay(user_text="Scheduled Reminder", initial_state="SPEAKING")
+                self.overlay.update_interaction(user_text="Scheduled Reminder", response_text=text)
+            else:
+                query_text = self.overlay.user_query_lbl.text().replace('"', '')
+                self.overlay.update_interaction(user_text=query_text, response_text=text)
 
     @Slot(str)
     def _on_state_change(self, state: str):
@@ -1206,6 +1212,8 @@ class MainWindow(QMainWindow):
                 self.overlay.hide_overlay()
             if hasattr(self, "hotkey_listener"):
                 self.hotkey_listener.stop()
+            if hasattr(self.core, "reminders"):
+                self.core.reminders.cancel_all()
             self.core.wake_detector.stop()
             self.core.tts.stop()
             self.worker_thread.quit()

@@ -25,6 +25,11 @@ import urllib.parse
 import urllib.request
 
 from config.settings import SettingsManager
+from core.ambient_intelligence import (
+    ClipboardIntelligenceService,
+    ReminderManager,
+    WorkstationBriefingService,
+)
 from core.knowledge_engine import RealWorldKnowledgeEngine
 from core.memory import MemoryManager
 
@@ -61,6 +66,9 @@ class DeliberativeReasoningEngine:
         self.settings = SettingsManager()
         self.memory = memory_manager or MemoryManager()
         self.knowledge = RealWorldKnowledgeEngine()
+        self.reminders = ReminderManager()
+        self.briefing = WorkstationBriefingService(self.knowledge)
+        self.clipboard = ClipboardIntelligenceService(self.knowledge)
 
     def deliberate(self, user_text: str) -> DeliberationResult:
         """
@@ -250,7 +258,89 @@ class DeliberativeReasoningEngine:
                     response_text=f"I don't have a record of your {search_key} yet, {user_name}. Tell me: 'Remember that my {search_key} is ...', and I'll keep it stored.",
                 )
 
-        # ── 5. Explicit Desktop Commands ──────────────────────────────────────
+        # ── 5a. Ambient & Proactive Features (Reminders, Briefing, Clipboard) ─
+        # 1. Background Timers & Reminders
+        if re.search(r"\b(?:list|show|what\s+are)\s+(?:my\s+)?(?:active\s+)?(?:reminders|timers)\b", cmd_lower):
+            active = self.reminders.list_active()
+            if not active:
+                msg = f"You have no active reminders or timers right now, {user_name}."
+            else:
+                lines = [f"{r['message']} (at {r['trigger_at']})" for r in active]
+                msg = f"Active reminders: {'; '.join(lines)}."
+            return DeliberationResult(
+                thought="Reminder Manager: Listed active scheduled reminders.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=msg,
+            )
+
+        if re.search(r"\b(?:cancel|clear|delete|stop)\s+(?:all\s+)?(?:my\s+)?(?:reminders|timers)\b", cmd_lower):
+            cleared = self.reminders.cancel_all()
+            msg = f"Cancelled {cleared} active reminder(s), {user_name}." if cleared else f"There were no active reminders to cancel, {user_name}."
+            return DeliberationResult(
+                thought="Reminder Manager: Cleared scheduled background timers.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=msg,
+            )
+
+        rem_scheduled = self.reminders.schedule_from_text(clean_text)
+        if rem_scheduled:
+            _, delay_str, task_msg = rem_scheduled
+            return DeliberationResult(
+                thought=f"Reminder Manager: Scheduled non-blocking timer for '{task_msg}' in {delay_str}.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=f"Reminder set, {user_name}. I will notify you in {delay_str}: {task_msg}.",
+            )
+
+        # 2. Executive Morning / Status Briefing & Battery / Diagnostics
+        if re.search(
+            r"\b(?:morning\s+briefing|daily\s+briefing|status\s+briefing|give\s+me\s+(?:a\s+)?briefing|"
+            r"full\s+diagnostics|system\s+diagnostics|workstation\s+report|status\s+report)\b",
+            cmd_lower,
+        ):
+            summary = self.briefing.generate_briefing(
+                user_name=user_name,
+                include_environment=True,
+                active_reminders_count=len(self.reminders.list_active()),
+            )
+            return DeliberationResult(
+                thought="Workstation Briefing: Synthesized live PC telemetry and local environmental conditions.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=summary,
+            )
+
+        if re.search(r"\b(?:battery\s+(?:level|status|percentage)|how\s+much\s+battery|what(?:\'s|\s+is)\s+using\s+(?:my\s+)?(?:ram|memory))\b", cmd_lower):
+            diag = self.briefing.get_system_diagnostics()
+            if "battery" in cmd_lower:
+                bat_msg = f"Your battery is at {diag['battery']}." if diag["battery"] else "No battery sensor was detected on this desktop."
+                return DeliberationResult(
+                    thought="Power Telemetry: Read real-time battery state.",
+                    is_sensible=True,
+                    intent="conversation",
+                    response_text=bat_msg,
+                )
+            top = diag["top_process"] or "system processes"
+            return DeliberationResult(
+                thought="Memory Telemetry: Identified highest memory-consuming process.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=f"System RAM is at {diag['ram_percent']}% ({diag['ram_used_gb']} of {diag['ram_total_gb']} GB). The highest memory consumer is {top}.",
+            )
+
+        # 3. Live Clipboard Intelligence
+        if re.search(r"\b(?:clipboard|what\s+i\s+copied|what\s+did\s+i\s+copy)\b", cmd_lower):
+            clip_ans = self.clipboard.analyze_clipboard(cmd_lower)
+            return DeliberationResult(
+                thought="Clipboard Intelligence: Analyzed current Windows clipboard content directly.",
+                is_sensible=True,
+                intent="conversation",
+                response_text=clip_ans,
+            )
+
+        # ── 5b. Explicit Desktop Commands ─────────────────────────────────────
         # Guard: questions like "how do I open task manager?" or "what is Google Chrome?"
         # should be answered directly by FRIDAY rather than launching apps or browsers.
         is_informational_question = bool(

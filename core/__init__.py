@@ -1,4 +1,9 @@
 from .assistant import FridayCore
+from .ambient_intelligence import (
+    ClipboardIntelligenceService,
+    ReminderManager,
+    WorkstationBriefingService,
+)
 from .command_router import CommandRouter
 from .deliberative_engine import DeliberativeReasoningEngine
 from .knowledge_engine import RealWorldKnowledgeEngine
@@ -8,6 +13,9 @@ from .memory import MemoryManager
 
 __all__ = [
     "FridayCore",
+    "ClipboardIntelligenceService",
+    "ReminderManager",
+    "WorkstationBriefingService",
     "CommandRouter",
     "DeliberativeReasoningEngine",
     "RealWorldKnowledgeEngine",
