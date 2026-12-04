@@ -203,12 +203,22 @@ class CommandRouter:
                 f"Recorded by FRIDAY AI Assistant."
             )
 
+        # Synthesize real-world knowledge for any other topic using FRIDAY's knowledge engine
+        summary = None
+        try:
+            k_ans = self.intelligence.knowledge.answer(f"tell me about {clean_topic}")
+            if k_ans and k_ans.text:
+                summary = k_ans.text
+        except Exception:
+            summary = None
+
         title_words = clean_topic.title()
+        body_text = summary if summary else clean_topic
         return (
             f"=== Note: {title_words} ===\n\n"
             f"Date: {now_str}\n\n"
-            f"Content:\n"
-            f"• {clean_topic}\n\n"
+            f"Summary:\n"
+            f"• {body_text}\n\n"
             f"Recorded by FRIDAY AI Assistant."
         )
 

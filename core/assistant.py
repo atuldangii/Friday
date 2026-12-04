@@ -75,6 +75,7 @@ class FridayCore:
         self.tts = TextToSpeechEngine()
         self.recognizer = SpeechRecognizer()
         self.wake_detector = WakeWordDetector(on_wake_detected=self._on_wake_word_activated)
+        self._cancel_requested = False
 
         # UI Callbacks
         self.on_state_change: Optional[Callable[[str], None]] = None
@@ -94,8 +95,19 @@ class FridayCore:
         self.wake_detector.pause()
 
     def resume_listening(self):
-        """Resumes background wake-word audio capture."""
+        """Resumes background wake-word audio capture and clears any prior emergency stop."""
+        self.security.reset_emergency_stop()
         self.wake_detector.resume()
+
+    def cancel_current_task(self):
+        """Cancels any running task or speech while keeping FRIDAY listening and ready."""
+        self._cancel_requested = True
+        self.planner.cancel()
+        self.tts.stop()
+        self.security.reset_emergency_stop()
+        self._set_state("IDLE")
+        if self.settings.get("wake_word.enabled", True):
+            self.resume_listening()
 
     def is_listening(self) -> bool:
         """Returns True if wake-word detection is running and unpaused."""
@@ -173,9 +185,9 @@ class FridayCore:
 
         self._set_state("PROCESSING")
 
-        # Check emergency stop reset if user says "resume" or "clear stop"
+        # Check emergency stop reset if user says "clear stop" or "reset emergency"
         if "clear stop" in clean_text.lower() or "reset emergency" in clean_text.lower():
-            self.security.reset_emergency_stop()
+            self.resume_listening()
             msg = "Emergency stop cleared. Systems are online."
             if self.on_chat_message:
                 self.on_chat_message("FRIDAY", msg)
@@ -183,9 +195,17 @@ class FridayCore:
             self._set_state("IDLE")
             return msg
 
+        # Starting a new command clears any prior cancellation/emergency lock
+        self._cancel_requested = False
+        self.security.reset_emergency_stop()
+
         # ── 1. Deliberative Thinking & Sensibility Phase ──────────────────────
         self._set_state("THINKING")
         deliberation = self.intelligence.deliberate(clean_text)
+
+        if self._cancel_requested or self.security.is_emergency_stop_active():
+            self._set_state("STOPPED" if self.security.is_emergency_stop_active() else "IDLE")
+            return "Task cancelled."
 
         # Emit thought reflection to UI
         if deliberation.thought and self.on_chat_message:
@@ -206,8 +226,14 @@ class FridayCore:
                 progress_callback=self.on_task_progress,
             )
         else:
+            user_name = self.settings.get("user_name", "Boss")
             response_message = deliberation.response_text or f"I'm here, {user_name}. How can I assist you right now?"
             success = deliberation.is_sensible
+
+        if self._cancel_requested or self.security.is_emergency_stop_active():
+            self.security.log_audit("COMMAND_CANCELLED", "process_command", clean_text, success=False)
+            self._set_state("STOPPED" if self.security.is_emergency_stop_active() else "IDLE")
+            return response_message or "Task cancelled."
 
         t_end = time.perf_counter()
         elapsed_ms = (t_end - t_start) * 1000
@@ -235,10 +261,10 @@ class FridayCore:
         self.tts.speak(response_message)
         if is_voice:
             self.tts.wait_until_done(timeout=7.0)
-        self._set_state("IDLE")
+        self._set_state("STOPPED" if self.security.is_emergency_stop_active() else "IDLE")
 
         # Automatically resume wake-word detection for the NEXT command
-        if self.wake_detector._running:
+        if not self.security.is_emergency_stop_active() and self.wake_detector._running:
             self.wake_detector.resume()
 
         return response_message

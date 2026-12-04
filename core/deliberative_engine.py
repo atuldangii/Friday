@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 
 from config.settings import SettingsManager
+from core.knowledge_engine import RealWorldKnowledgeEngine
 from core.memory import MemoryManager
 
 
@@ -59,6 +60,7 @@ class DeliberativeReasoningEngine:
     def __init__(self, memory_manager: Optional[MemoryManager] = None):
         self.settings = SettingsManager()
         self.memory = memory_manager or MemoryManager()
+        self.knowledge = RealWorldKnowledgeEngine()
 
     def deliberate(self, user_text: str) -> DeliberationResult:
         """
@@ -249,23 +251,46 @@ class DeliberativeReasoningEngine:
                 )
 
         # ── 5. Explicit Desktop Commands ──────────────────────────────────────
-        # Explicit app launch
+        # Guard: questions like "how do I open task manager?" or "what is Google Chrome?"
+        # should be answered directly by FRIDAY rather than launching apps or browsers.
+        is_informational_question = bool(
+            re.match(
+                r"^(?:what\s+(?:is|are|was|were)|who\s+(?:is|was|are|were)|"
+                r"why\s+(?:is|are|do|does|did|was|were)|"
+                r"when\s+(?:is|was|did|were)|where\s+(?:is|are|was)|"
+                r"how\s+(?:does|do|did|is|are|to|can\s+i|many|much|far|tall|old|long)|"
+                r"explain|define|tell\s+me\s+about)\b",
+                cmd_lower,
+            )
+        )
+        is_screen_or_math = bool(
+            re.search(
+                r"\b(?:on\s+my\s+screen|displayed\s+on\s+my\s+screen|analyze\s+my\s+screen|look\s+at\s+my\s+screen)\b"
+                r"|\b(?:what\s+is|what\'s)\s+[0-9]+(?:\.[0-9]+)?\s*[\+\-\*\/x]\s*[0-9]+",
+                cmd_lower,
+            )
+        )
+
+        # Explicit app launch & automation patterns
         app_patterns = [
-            r"\b(?:open|launch|start|run)\s+(chrome|google chrome|edge|microsoft edge|firefox|notepad|calculator|calc|paint|cmd|command prompt|powershell|task manager|explorer|settings)\b",
+            r"\b(?:open|launch|start|run)\s+(?:the\s+)?(chrome|google chrome|edge|microsoft edge|firefox|notepad|calculator|calc|paint|cmd|command prompt|powershell|task manager|explorer|settings)\b",
             r"\b(?:go to|open|visit)\s+(?:https?:\/\/|[a-z0-9\-]+\.(?:com|org|net|io|edu|gov))\b",
             r"\b(?:open|launch)\s+youtube\b",
             r"\b(?:play\s+.+\s+on\s+youtube|search\s+youtube\s+for)\b",
             r"\b(?:open|explore)\s+(?:downloads|documents|desktop|pictures|music|videos)\b",
-            r"\b(?:find|search\s+for)\s+(?:file|document|resume)\b",
+            r"\b(?:find|search\s+for)\s+(?:my\s+)?(?:file|document|resume)\b",
             r"\b(?:organize|sort)\s+(?:my\s+)?(?:downloads|documents|desktop)\b",
-            r"\b(?:take\s+a\s+screenshot|capture\s+screen|analyze\s+my\s+screen)\b",
-            r"\b(?:shut\s*down|restart|sleep|lock|hibernate)\s+(?:my\s+)?(?:computer|pc|system|workstation)\b",
-            r"\b(?:mute|unmute|play|pause|next track|previous track)\b",
-            r"\b(?:calculate|compute)\b",
+            r"\b(?:take\s+a\s+screenshot|capture\s+screen|analyze\s+my\s+screen|what(?:\s+is|\'s)\s+on\s+my\s+screen|explain\s+what\s+is\s+displayed\s+on\s+my\s+screen|explain\s+my\s+screen|look\s+at\s+my\s+screen)\b",
+            r"\b(?:shut\s*down|restart|sleep|lock|hibernate)\s+(?:my\s+)?(?:computer|pc|system|workstation|laptop)\b",
+            r"^(?:mute|unmute|pause|resume|next\s+track|previous\s+track|prev\s+track|volume\s+up|volume\s+down)\b|\b(?:pause|stop|resume|mute|unmute)\s+(?:the\s+)?(?:video|music|audio|sound|playback|youtube|track|song)\b|^play\s+(?!chess\b|a\s+game\b).+",
+            r"^(?:please\s+|can\s+you\s+)?(?:calculate|compute)\b|\b(?:calculate|compute)\s+[0-9\(]",
             r"\b(?:what is)\s+[0-9]+(?:\.[0-9]+)?\s*[\+\-\*\/x]\s*[0-9]+",
-            r"\b(?:write|draft|type)\s+(?:a\s+)?note\b",
+            r"\b(?:write|draft|type)\s+(?:a\s+)?(?:short\s+)?note\b",
         ]
-        is_explicit_desktop_action = any(re.search(pat, cmd_lower) for pat in app_patterns)
+        is_explicit_desktop_action = (
+            (not is_informational_question or is_screen_or_math)
+            and any(re.search(pat, cmd_lower) for pat in app_patterns)
+        )
 
         if is_explicit_desktop_action:
             thought = f"Task Planning: User issued a specific desktop automation command: '{clean_text}'. Sensibility verified; proceeding with execution."
@@ -341,7 +366,17 @@ class DeliberativeReasoningEngine:
             f"Keep responses natural, helpful, and concise for spoken voice delivery (1-3 sentences unless more detail is requested)."
         )
 
-        full_prompt = f"Recent conversation:\n{history_context}\n\nUser: {prompt}"
+        live_context = ""
+        if re.search(
+            r"\b(?:weather|temperature|forecast|price|cost|rate|current|latest|today|now|time\s+in|"
+            r"exchange\s+rate|convert\s+\d|score|winner|news|2025|2026)\b",
+            prompt.lower(),
+        ):
+            live_snippet = self.knowledge.get_live_context_snippet(prompt)
+            if live_snippet:
+                live_context = f"\n\nReal-time background knowledge:\n{live_snippet}"
+
+        full_prompt = f"Recent conversation:\n{history_context}{live_context}\n\nUser: {prompt}"
 
         try:
             if provider == "gemini":
@@ -431,30 +466,37 @@ class DeliberativeReasoningEngine:
                 f"I'm functioning at peak performance, {user_name}. Background listening is active, memory buffers are clear, and I'm ready to assist you.",
             )
 
-        # 3. Generic greetings
-        if any(p_lower.startswith(g) for g in ["hello", "hi", "hey", "good morning", "good evening", "good afternoon"]):
+        # 3. Generic greetings (word-boundary safe so "hi-fi" or "heydrich" doesn't trigger)
+        if re.match(r"^(?:hello|hi|hey|good\s+morning|good\s+evening|good\s+afternoon)\b", p_lower):
             thought = "Conversational dialogue: Warm, authoritative greeting."
             return (
                 thought,
                 f"Greetings, {user_name}. All systems are optimal and running at full efficiency. How are you doing today?",
             )
 
-        # ── B. Emotional Empathy & User Feelings
-        if any(w in p_lower for w in ["tired", "exhausted", "sleepy", "drained"]):
+        is_knowledge_q = bool(
+            re.match(
+                r"^(?:what|who|why|when|where|how|explain|define|tell\s+me\s+about|convert|calculate)\b",
+                p_lower,
+            )
+        )
+
+        # ── B. Emotional Empathy & User Feelings (skip when user is asking a factual question)
+        if not is_knowledge_q and any(re.search(rf"\b{w}\b", p_lower) for w in ["tired", "exhausted", "sleepy", "drained"]):
             thought = "Empathetic dialogue: Recognizing user fatigue."
             return (
                 thought,
                 f"It sounds like you've been putting in hard work today, {user_name}. Consider taking a short break or letting me play some calming ambient music on YouTube.",
             )
 
-        if any(w in p_lower for w in ["stressed", "overwhelmed", "anxious", "frustrated", "angry", "sad"]):
+        if not is_knowledge_q and any(re.search(rf"\b{w}\b", p_lower) for w in ["stressed", "overwhelmed", "anxious", "frustrated", "angry", "sad"]):
             thought = "Empathetic dialogue: Providing reassurance and composure."
             return (
                 thought,
                 f"Take a deep breath, {user_name}. Whatever you're dealing with, we'll tackle it step by step. I'm here to handle the repetitive desktop tasks so you can focus.",
             )
 
-        if any(w in p_lower for w in ["happy", "great", "awesome", "excited", "good day", "feeling good"]):
+        if not is_knowledge_q and any(re.search(rf"\b{w}\b", p_lower) for w in ["happy", "great", "awesome", "excited", "good day", "feeling good"]):
             thought = "Conversational dialogue: Positive reinforcement."
             return (
                 thought,
@@ -462,25 +504,25 @@ class DeliberativeReasoningEngine:
             )
 
         # ── C. Gratitude & Courtesy
-        if any(w in p_lower for w in ["thank you", "thanks", "appreciate it", "good job", "well done", "awesome"]):
+        if not is_knowledge_q and any(re.search(rf"\b{w}\b", p_lower) for w in ["thank you", "thanks", "appreciate it", "good job", "well done"]):
             thought = "Conversational courtesy: Acknowledging user gratitude."
             return (
                 thought,
                 f"Always at your service, {user_name}. It's what I was engineered for.",
             )
 
-        if any(w in p_lower for w in ["who are you", "what are you", "what is your name", "tell me about yourself"]):
+        if any(p in p_lower for p in ["who are you", "what are you", "what is your name", "tell me about yourself"]):
             thought = "Identity Inquiry: Explaining FRIDAY's architecture and purpose."
             return (
                 thought,
-                f"I am FRIDAY—your personal AI desktop assistant for Windows 11. I manage your applications, write notes, navigate the web, safeguard your files, and keep our conversations in active memory.",
+                f"I am FRIDAY—your personal AI desktop assistant for Windows 11. I manage your applications, write notes, answer real-world questions directly, safeguard your files, and keep our conversations in active memory.",
             )
 
-        if any(w in p_lower for w in ["who made you", "who created you", "who is your developer", "who built you"]):
+        if any(p in p_lower for p in ["who made you", "who created you", "who is your developer", "who built you"]):
             thought = "Identity Inquiry: Acknowledging developer origin."
             return (
                 thought,
-                f"I was created as an advanced, autonomous desktop assistant inspired by Tony Stark's FRIDAY system, engineered to provide seamless voice automation across Windows 11.",
+                f"I was created as an advanced, autonomous desktop assistant inspired by Tony Stark's FRIDAY system, engineered to provide seamless voice automation and intelligence across Windows 11.",
             )
 
         # ── D. Humor & Witty Banter
@@ -494,8 +536,9 @@ class DeliberativeReasoningEngine:
             import random
             return (thought, f"{random.choice(jokes)} Hope that brings a smile to your face, {user_name}.")
 
-        # ── E. System Information Questions (Spoken accurately without browser)
-        if any(w in p_lower for w in ["what time is it", "current time", "what's the time", "tell me the time"]):
+        # ── E. Local System Information Questions (Spoken accurately without browser)
+        has_location_time = bool(re.search(r"\btime\s+(?:in|at)\s+[a-z]+", p_lower))
+        if not has_location_time and any(w in p_lower for w in ["what time is it", "current time", "what's the time", "tell me the time"]):
             now_t = datetime.now().strftime("%I:%M %p")
             thought = "System Query: Current local time."
             return (thought, f"It is currently {now_t}, {user_name}.")
@@ -512,65 +555,25 @@ class DeliberativeReasoningEngine:
             thought = "System Diagnostics: Real-time CPU and memory telemetry."
             return (thought, f"All systems are green, {user_name}. CPU utilization is at {cpu}%, and system memory is at {mem}%.")
 
-        # ── F. General Knowledge & Conceptual Inquiries (Instant background synthesis)
-        # Instead of dumping user into Chrome, fetch factual summary in background!
-        knowledge_summary = self._fetch_instant_knowledge(p_lower)
-        if knowledge_summary:
-            thought = f"Knowledge Synthesis: Retrieved concise factual answer for '{prompt}' without browser intrusion."
-            return (thought, f"{knowledge_summary}, {user_name}.")
+        # ── F. Self-Contained Real-World Knowledge Synthesis (Never opens browser)
+        knowledge_ans = self.knowledge.answer(prompt, history=history)
+        if knowledge_ans and knowledge_ans.text:
+            thought = knowledge_ans.thought or f"Knowledge Synthesis: Answered '{prompt}' directly without opening a browser."
+            return (thought, knowledge_ans.text)
 
-        # ── G. Thoughtful Default Conversational Response
-        thought = f"Conversational reflection: Generating a thoughtful, open response to '{prompt}'."
+        # ── G. Honest Fallback (Never launches Chrome uninvited)
+        thought = f"Conversational reflection: No offline or live snippet matched '{prompt}'."
         return (
             thought,
-            f"I hear you, {user_name}. While I'm continuously expanding my knowledge base, I'm right here with you. Would you like me to look deeper into that or assist you with something on your desktop?",
+            f"I couldn't retrieve an answer for '{prompt}' right now, {user_name}. Make sure your internet connection is active or add a Gemini API key in Settings for full reasoning.",
         )
 
-    # ── Instant Knowledge Synthesizer (DuckDuckGo / Wikipedia API) ─────────────
+    # ── Instant Knowledge Synthesizer (Backwards-compatible wrapper) ─────────
 
     def _fetch_instant_knowledge(self, query: str) -> Optional[str]:
         """
         Fetches an authoritative concise summary of real-world knowledge in the background.
         Never opens a browser window; returns clean spoken prose.
         """
-        clean_q = re.sub(r"^(?:what\s+is|who\s+is|who\s+was|tell\s+me\s+about|explain)\s+", "", query).strip("?. ")
-        if len(clean_q) < 3:
-            return None
-
-        # 1. Check common built-in science/computing facts
-        quick_facts = {
-            "ai": "Artificial Intelligence is the simulation of human intelligence processes by computer systems, encompassing learning, reasoning, and self-correction.",
-            "artificial intelligence": "Artificial Intelligence is the science of training computers to perform tasks that typically require human cognition, such as decision-making, speech recognition, and visual perception.",
-            "quantum computing": "Quantum computing utilizes the quantum mechanical phenomena of superposition and entanglement to solve complex computational problems exponentially faster than classical computers.",
-            "photosynthesis": "Photosynthesis is the biological process used by plants and other organisms to convert light energy into chemical energy stored in carbohydrates.",
-            "python": "Python is a high-level, dynamically typed programming language known for its clean syntax, versatility in AI and automation, and extensive ecosystem.",
-            "nikola tesla": "Nikola Tesla was a visionary electrical engineer and inventor who designed the alternating current electricity system, radio fundamentals, and the Tesla coil.",
-            "albert einstein": "Albert Einstein was a theoretical physicist widely acknowledged as one of the greatest scientists of all time, best known for developing the theory of relativity.",
-            "speed of light": "The speed of light in a vacuum is approximately 300,000 kilometers per second, or 186,000 miles per second.",
-            "gravity": "Gravity is the natural force that causes objects with mass or energy to be attracted to one another.",
-            "machine learning": "Machine learning is a subset of artificial intelligence focused on building algorithms that learn patterns from data and improve their performance over time.",
-            "internet": "The internet is a globally connected network of computers that communicate using standardized Internet Protocol protocols.",
-        }
-        for k, fact in quick_facts.items():
-            if k == clean_q or f" {k} " in f" {clean_q} ":
-                return fact
-
-        # 2. Query DuckDuckGo Instant Answer API in background
-        try:
-            encoded = urllib.parse.quote(clean_q)
-            url = f"https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
-            req = urllib.request.Request(url, headers={"User-Agent": "FridayAssistant/1.2"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                abstract = data.get("AbstractText", "")
-                if abstract and len(abstract) > 30:
-                    # Clean to 1-2 concise sentences
-                    sentences = abstract.split(". ")
-                    summary = ". ".join(sentences[:2])
-                    if not summary.endswith("."):
-                        summary += "."
-                    return summary
-        except Exception:
-            pass
-
-        return None
+        ans = self.knowledge.answer(query)
+        return ans.text if ans else None

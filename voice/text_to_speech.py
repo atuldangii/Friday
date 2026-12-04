@@ -23,10 +23,15 @@ def clean_speech_text(text: str) -> str:
         return ""
     # Remove code blocks
     t = re.sub(r"```[\s\S]*?```", "", text)
-    # Convert math symbols to spoken words
-    t = t.replace("*", " times ").replace("/", " divided by ").replace("=", " equals ").replace("+", " plus ")
+    # Speak common units naturally before math operator replacement
+    t = re.sub(r"\bkm/h\b", "kilometers per hour", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bm/s\b", "meters per second", t, flags=re.IGNORECASE)
+    # Convert math operators to spoken words only in numeric/math contexts
+    t = re.sub(r"(\d)\s*\*\s*(\d)", r"\1 times \2", t)
+    t = re.sub(r"(\d)\s*/\s*(\d)", r"\1 divided by \2", t)
+    t = t.replace("=", " equals ").replace("+", " plus ")
     # Remove markdown formatting symbols
-    t = re.sub(r"[=\*#_\~`]", " ", t)
+    t = re.sub(r"[=\*#_\~`/]", " ", t)
     # Replace bullets and long dashes with natural pauses
     t = re.sub(r"[•\-\–\—]", ", ", t)
     # Remove URLs completely

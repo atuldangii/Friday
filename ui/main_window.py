@@ -183,13 +183,20 @@ class AssistantWorker(QObject):
 
     @Slot()
     def handle_voice_listen(self):
+        was_running = self.core.wake_detector._running
+        if was_running:
+            self.core.wake_detector.pause()
         self.state_change.emit("LISTENING")
-        success, text = self.core.recognizer.listen_and_recognize(timeout=5.0, phrase_time_limit=8.0)
-        if success and text:
-            self.core.process_command(text, is_voice=True)
-        else:
-            self.state_change.emit("IDLE")
-        self.finished.emit()
+        try:
+            success, text = self.core.recognizer.listen_and_recognize(timeout=5.0, phrase_time_limit=8.0)
+            if success and text:
+                self.core.process_command(text, is_voice=True)
+            else:
+                self.state_change.emit("IDLE")
+        finally:
+            if was_running and not self.core.security.is_emergency_stop_active():
+                self.core.wake_detector.resume()
+            self.finished.emit()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -198,6 +205,8 @@ class AssistantWorker(QObject):
 
 class MainWindow(QMainWindow):
     confirm_action_signal = Signal(object)
+    run_command_signal = Signal(str)
+    run_voice_listen_signal = Signal()
 
     def __init__(self, core: FridayCore):
         super().__init__()
@@ -208,6 +217,9 @@ class MainWindow(QMainWindow):
         self.worker        = AssistantWorker(self.core)
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.start()
+
+        self.run_command_signal.connect(self.worker.handle_command)
+        self.run_voice_listen_signal.connect(self.worker.handle_voice_listen)
 
         # Floating HUD Overlay for background/cross-app interaction
         self.overlay = FridayOverlayWindow()
@@ -682,19 +694,19 @@ class MainWindow(QMainWindow):
         pause_btn.setCursor(Qt.PointingHandCursor)
         pause_btn.setFixedHeight(36)
         pause_btn.setStyleSheet(self._control_btn_style())
-        pause_btn.clicked.connect(lambda: self.core.wake_detector.pause())
+        pause_btn.clicked.connect(self._pause_listening)
 
         stop_btn = QPushButton("⏹  Stop")
         stop_btn.setCursor(Qt.PointingHandCursor)
         stop_btn.setFixedHeight(36)
         stop_btn.setStyleSheet(self._control_btn_style())
-        stop_btn.clicked.connect(lambda: self.core.wake_detector.stop())
+        stop_btn.clicked.connect(self._stop_listening)
 
         cancel_btn = QPushButton("✕  Cancel Task")
         cancel_btn.setCursor(Qt.PointingHandCursor)
         cancel_btn.setFixedHeight(36)
         cancel_btn.setStyleSheet(self._control_btn_style())
-        cancel_btn.clicked.connect(self._trigger_emergency_stop)
+        cancel_btn.clicked.connect(self._cancel_current_task)
 
         ctrl.addWidget(self.listen_btn)
         ctrl.addWidget(pause_btn)
@@ -970,9 +982,9 @@ class MainWindow(QMainWindow):
 
     def _on_overlay_mic_mute_toggled(self, is_muted: bool):
         if is_muted:
-            self.core.pause_listening()
+            self._pause_listening()
         else:
-            self.core.resume_listening()
+            self._enable_listening()
 
     def _on_wake_detected_ui(self, command: Optional[str] = None):
         """Called on GUI thread when wake-word is detected while user is in any other application."""
@@ -1026,21 +1038,39 @@ class MainWindow(QMainWindow):
             self._execute_text(text)
 
     def _execute_text(self, text: str):
-        self.worker.handle_command(text)
+        self.run_command_signal.emit(text)
 
     def _toggle_voice_input(self):
         if not self.core.is_listening():
             self._enable_listening()
         else:
-            self.worker.handle_voice_listen()
+            self.run_voice_listen_signal.emit()
+
+    def _cancel_current_task(self):
+        """Cancels the active task or speech while keeping FRIDAY listening and ready."""
+        self.core.cancel_current_task()
+        self._enable_listening()
+        self._on_state_change("IDLE")
+        if self.overlay.isVisible():
+            self.overlay.update_interaction("Cancelled", "Task cancelled. Ready for your next command.")
+        self.chat_widget.add_message("SYSTEM", "Task cancelled. I'm still listening and ready for your next command.")
+
+    def _stop_listening(self):
+        """Stops active speech and pauses listening until resumed."""
+        self.core.planner.cancel()
+        self.core.tts.stop()
+        self.core.pause_listening()
+        self.overlay.set_mic_muted(True)
+        self._on_state_change("STOPPED")
 
     def _trigger_emergency_stop(self):
         self.core.security.trigger_emergency_stop()
+        self.core.planner.cancel()
         self.core.wake_detector.stop()
         self.core.tts.stop()
-        self.visualizer.set_state("STOPPED")
-        self.overlay.set_state("STOPPED")
-        self.chat_widget.add_message("SYSTEM", "EMERGENCY STOP ACTIVATED. All background tasks paused.")
+        self.overlay.set_mic_muted(True)
+        self._on_state_change("STOPPED")
+        self.chat_widget.add_message("SYSTEM", "EMERGENCY STOP ACTIVATED. Task halted — click Resume or type a new command to continue.")
 
     def _clear_chat(self):
         self.chat_widget.clear()
@@ -1139,8 +1169,11 @@ class MainWindow(QMainWindow):
         self.tray_icon.show()
 
     def _enable_listening(self):
+        self.core.security.reset_emergency_stop()
         self.core.resume_listening()
         self.overlay.set_mic_muted(False)
+        self.visualizer.set_state("IDLE")
+        self.overlay.set_state("IDLE")
         if hasattr(self, "listen_btn") and self.listen_btn:
             self.listen_btn.setText("🎙  Listening (Always Active)")
             self.listen_btn.setStyleSheet("background: rgba(34, 197, 94, 0.12); border: 1.5px solid #22C55E; border-radius: 8px; color: #22C55E; font-weight: bold; font-size: 11.5px; padding: 0 14px;")

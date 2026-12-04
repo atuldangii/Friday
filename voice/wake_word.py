@@ -26,6 +26,7 @@ class WakeWordDetector:
 
         self._running = False
         self._paused = False
+        self._generation = 0
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
@@ -33,10 +34,13 @@ class WakeWordDetector:
         """Starts background hands-free listening."""
         with self._lock:
             if self._running:
+                self._paused = False
                 return
             self._running = True
             self._paused = False
-            self._thread = threading.Thread(target=self._listen_loop, daemon=True)
+            self._generation += 1
+            gen = self._generation
+            self._thread = threading.Thread(target=self._listen_loop, args=(gen,), daemon=True)
             self._thread.start()
 
     def pause(self):
@@ -44,14 +48,18 @@ class WakeWordDetector:
         self._paused = True
 
     def resume(self):
-        """Resumes wake-word detection."""
-        self._paused = False
+        """Resumes wake-word detection, restarting the listener thread if stopped."""
+        if not self._running:
+            self.start()
+        else:
+            self._paused = False
 
     def stop(self):
         """Stops the background detector."""
         with self._lock:
             self._running = False
             self._paused = False
+            self._generation += 1
 
     def is_running(self) -> bool:
         return self._running and not self._paused
@@ -111,8 +119,10 @@ class WakeWordDetector:
             print(f"[WakeWordDetector] Error in wake callback: {e}")
             self.resume()
 
-    def _listen_loop(self):
+    def _listen_loop(self, generation: Optional[int] = None):
         """Background continuous audio monitor with persistent mic stream."""
+        if generation is None:
+            generation = self._generation
         recognizer = sr.Recognizer()
         recognizer.energy_threshold = 220
         recognizer.dynamic_energy_threshold = True
@@ -121,7 +131,7 @@ class WakeWordDetector:
         recognizer.phrase_threshold = 0.2
         recognizer.non_speaking_duration = 0.4
 
-        while self._running:
+        while self._running and self._generation == generation:
             if self._paused or not self.settings.get("wake_word.enabled", True):
                 time.sleep(0.2)
                 continue
@@ -142,7 +152,7 @@ class WakeWordDetector:
                         recognizer.energy_threshold = 250
 
                     # Persistent listening loop on the open mic stream
-                    while self._running and not self._paused:
+                    while self._running and not self._paused and self._generation == generation:
                         # Safety check: keep energy threshold responsive
                         if recognizer.energy_threshold > 400:
                             recognizer.energy_threshold = 250
@@ -151,7 +161,7 @@ class WakeWordDetector:
                         except sr.WaitTimeoutError:
                             continue
 
-                        if self._paused or not self._running:
+                        if self._paused or not self._running or self._generation != generation:
                             break
 
                         # Recognize audio
